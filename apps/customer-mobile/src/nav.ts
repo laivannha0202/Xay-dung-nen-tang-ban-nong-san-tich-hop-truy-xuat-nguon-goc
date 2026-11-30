@@ -1,36 +1,20 @@
 import Constants from 'expo-constants'
+import type { Route } from '@agrimarket/core'
+import { API_BASE } from './api'
 
-export type Route =
-  | { name: 'products'; q?: string; category?: string }
-  | { name: 'product'; key: string }
-  | { name: 'scan' }
-  | { name: 'trace'; token: string }
-  | { name: 'checkout'; code?: string }
-  | { name: 'vouchers' }
-  | { name: 'orders' }
-  | { name: 'order'; id: string }
-  | { name: 'review'; orderLineId: string; productName: string }
-  | { name: 'reviews' }
-  | { name: 'complaints' }
-  | { name: 'complaint'; id: string }
-  | { name: 'profile' }
-  | { name: 'addresses' }
-  | { name: 'security' }
-  | { name: 'saved'; kind: 'favourites' | 'viewed' }
+/** Navigation types live in core so the back/reduce rules are unit-tested; see mobile-nav.ts. */
+export type { Route, Tab } from '@agrimarket/core'
+export { extractToken } from '@agrimarket/core'
 
 /** Tem mẫu printed on the demo packaging / QR card. */
 export const DEMO_TRACE_TOKEN = 'demo-ca-chua-lo-0001'
 
-/** Accepts a raw token or a full trace URL and pulls out the token. */
-export const extractToken = (raw: string): string => {
-  const t = raw.trim()
-  const m = t.match(/\/t\/([^/?#\s]+)/)
-  return m ? decodeURIComponent(m[1]!) : t
-}
-
 export interface Nav {
   push: (r: Route) => void
-  pop: () => void
+  /** Swaps the current screen — used when going back would re-run a one-shot form. */
+  replace: (r: Route) => void
+  /** `true` when the OS should handle the press instead (root of Home). */
+  pop: () => boolean
 }
 
 /**
@@ -44,8 +28,6 @@ export const WEB_BASE =
   process.env.EXPO_PUBLIC_WEB_BASE ??
   (Constants.expoConfig?.extra?.webBase as string | undefined) ??
   `http://${devHost}:3000`
-
-import { API_BASE } from './api'
 
 /**
  * Seed images live in customer-web's public dir; uploaded files are served — and

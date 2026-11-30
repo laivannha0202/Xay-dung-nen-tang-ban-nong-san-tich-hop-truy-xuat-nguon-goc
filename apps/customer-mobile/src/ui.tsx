@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { Animated, Easing, Image, Modal, Pressable, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native'
+import { Animated, Easing, Image, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import Ionicons from '@expo/vector-icons/Ionicons'
 import { radius, space, theme, font } from './theme'
 
@@ -101,30 +102,70 @@ export function Field({
   keyboardType,
   placeholder,
   editable = true,
+  autoComplete,
+  error,
 }: {
   label: string
   value: string
   onChangeText?: (v: string) => void
   secureTextEntry?: boolean
-  keyboardType?: 'default' | 'email-address' | 'numeric' | 'phone-pad'
+  keyboardType?: 'default' | 'email-address' | 'numeric' | 'number-pad' | 'phone-pad'
   placeholder?: string
   /** `false` renders a read-only value (e-mail, locked field) without dropping the layout. */
   editable?: boolean
+  /** Lets the OS keychain fill the field; otherwise derived from `keyboardType`/`secureTextEntry`. */
+  autoComplete?: 'email' | 'tel' | 'name' | 'current-password' | 'new-password' | 'street-address'
+  /** Message under the input: the API's field error, shown without hiding the typed value. */
+  error?: string | null
 }) {
+  const [hidden, setHidden] = useState(true)
+  // A password or an e-mail is never auto-corrected or capitalised: both come from the keychain.
+  const plain = keyboardType === 'email-address' || secureTextEntry
   return (
     <View style={{ gap: 4 }}>
       <Text style={styles.label}>{label}</Text>
-      <TextInput
-        style={[styles.input, !editable && { backgroundColor: theme.ivory, color: theme.muted }]}
-        value={value}
-        onChangeText={onChangeText}
-        secureTextEntry={secureTextEntry}
-        keyboardType={keyboardType ?? 'default'}
-        placeholder={placeholder}
-        placeholderTextColor={theme.muted}
-        editable={editable}
-        autoCapitalize={keyboardType === 'email-address' ? 'none' : 'sentences'}
-      />
+      <View style={styles.inputWrap}>
+        <TextInput
+          style={[
+            styles.input,
+            secureTextEntry && { paddingRight: 40 },
+            !editable && { backgroundColor: theme.ivory, color: theme.muted },
+            error ? { borderColor: theme.danger } : null,
+          ]}
+          value={value}
+          onChangeText={onChangeText}
+          secureTextEntry={secureTextEntry && hidden}
+          keyboardType={keyboardType ?? 'default'}
+          placeholder={placeholder}
+          placeholderTextColor={theme.muted}
+          editable={editable}
+          accessibilityLabel={label}
+          autoCapitalize={plain ? 'none' : 'sentences'}
+          autoCorrect={!plain}
+          autoComplete={
+            autoComplete ??
+            (keyboardType === 'email-address'
+              ? 'email'
+              : keyboardType === 'phone-pad'
+                ? 'tel'
+                : secureTextEntry
+                  ? 'current-password'
+                  : undefined)
+          }
+        />
+        {secureTextEntry ? (
+          <Pressable
+            onPress={() => setHidden((h) => !h)}
+            accessibilityRole="button"
+            accessibilityLabel={hidden ? 'Hiện mật khẩu' : 'Ẩn mật khẩu'}
+            hitSlop={10}
+            style={styles.reveal}
+          >
+            <Ionicons name={hidden ? 'eye-outline' : 'eye-off-outline'} size={19} color={theme.muted} />
+          </Pressable>
+        ) : null}
+      </View>
+      {error ? <Text style={styles.error}>{error}</Text> : null}
     </View>
   )
 }
@@ -201,6 +242,7 @@ export function BottomSheet({
   title: string
   children: React.ReactNode
 }) {
+  const insets = useSafeAreaInsets()
   const { height } = useWindowDimensions()
   const [mounted, setMounted] = useState(open)
   const slide = useRef(new Animated.Value(0)).current
@@ -221,20 +263,45 @@ export function BottomSheet({
   const translateY = slide.interpolate({ inputRange: [0, 1], outputRange: [Math.min(height * 0.6, 520), 0] })
 
   return (
-    <Modal transparent visible animationType="none" onRequestClose={onClose} statusBarTranslucent>
+    <Modal
+      transparent
+      visible
+      animationType="none"
+      onRequestClose={onClose}
+      statusBarTranslucent
+      navigationBarTranslucent
+    >
       <View style={styles.sheetRoot}>
         <Animated.View style={[StyleSheet.absoluteFill, { opacity: slide }]}>
           <Pressable style={styles.sheetBackdrop} onPress={onClose} accessibilityLabel="Đóng bảng chọn" />
         </Animated.View>
-        <Animated.View style={[styles.sheetPanel, { transform: [{ translateY }] }]}>
+        <Animated.View
+          style={[
+            styles.sheetPanel,
+            {
+              // Clear the gesture bar / Home indicator; the panel itself still reaches the edge.
+              paddingBottom: Math.max(insets.bottom, space.lg),
+              maxHeight: height - insets.top - 24,
+            },
+            { transform: [{ translateY }] },
+          ]}
+        >
           <View style={styles.sheetGrabber} />
           <View style={styles.sheetHead}>
             <Text style={styles.sheetTitle}>{title}</Text>
-            <Pressable onPress={onClose} accessibilityRole="button" accessibilityLabel="Đóng" hitSlop={8}>
+            <Pressable onPress={onClose} accessibilityRole="button" accessibilityLabel="Đóng" hitSlop={10} style={styles.sheetClose}>
               <Ionicons name="close" size={20} color={theme.muted} />
             </Pressable>
           </View>
-          {children}
+          {/* `flexShrink` lets a long list scroll instead of pushing the panel off screen. */}
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
+            bounces={false}
+            style={styles.sheetBody}
+          >
+            {children}
+          </ScrollView>
         </Animated.View>
       </View>
     </Modal>
@@ -301,6 +368,8 @@ const styles = StyleSheet.create({
     color: theme.text,
     backgroundColor: theme.white,
   },
+  inputWrap: { justifyContent: 'center' },
+  reveal: { position: 'absolute', right: 4, top: 0, bottom: 0, width: 36, alignItems: 'center', justifyContent: 'center' },
   error: { color: theme.danger, fontSize: 13, lineHeight: 19, fontFamily: font[400] },
   sectionLabel: {
     fontSize: 11,
@@ -349,9 +418,11 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: radius.xl,
     borderTopRightRadius: radius.xl,
     paddingHorizontal: space.lg,
-    paddingBottom: space.xl,
+    paddingBottom: space.lg,
     maxHeight: '78%',
   },
+  sheetBody: { flexGrow: 0, flexShrink: 1 },
+  sheetClose: { padding: 4 },
   sheetGrabber: { alignSelf: 'center', width: 40, height: 4, borderRadius: 2, backgroundColor: theme.border, marginTop: 8 },
   sheetHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: space.md },
   sheetTitle: { fontSize: 16, fontWeight: '700', fontFamily: font[700], color: theme.text },

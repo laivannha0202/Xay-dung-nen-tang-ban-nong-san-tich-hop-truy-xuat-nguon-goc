@@ -1,8 +1,17 @@
-import { useState } from 'react'
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+import { useRef, useState } from 'react'
+import {
+  Alert,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native'
 import { CameraView, useCameraPermissions } from 'expo-camera'
 import Ionicons from '@expo/vector-icons/Ionicons'
-import { api } from './api'
+import { ApiError, api } from './api'
 import { useAuth } from './auth'
 import { useFetch } from './useFetch'
 import { radius, space, theme, font } from './theme'
@@ -13,10 +22,14 @@ export function ScanScreen({ nav }: { nav: Nav }) {
   const [permission, requestPermission] = useCameraPermissions()
   const [manual, setManual] = useState('')
   const [error, setError] = useState<string | null>(null)
+  // A QR in view fires on every frame: one scan opens one dossier, and re-arms on the way back.
+  const busy = useRef(false)
 
   async function openToken(raw: string) {
+    if (busy.current) return
     const token = extractToken(raw)
     if (!token) return
+    busy.current = true
     try {
       await api(`/public/trace/${encodeURIComponent(token)}/scan`, { method: 'POST' })
     } catch {
@@ -24,7 +37,6 @@ export function ScanScreen({ nav }: { nav: Nav }) {
     }
     nav.push({ name: 'trace', token })
   }
-
   return (
     <ScrollView
       style={s.scroll}
@@ -125,14 +137,22 @@ export function AccountScreen({ nav }: { nav: Nav }) {
   const [form, setForm] = useState({ name: '', email: '', phone: '', password: '' })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // Field messages come from the API's `field_errors`; editing a field clears its own.
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
+  const edit = (k: keyof typeof form) => (v: string) => {
+    setForm((f) => ({ ...f, [k]: v }))
+    setFieldErrors(({ [k]: _clear, ...rest }) => rest)
+  }
 
   async function submit() {
     setBusy(true)
     setError(null)
+    setFieldErrors({})
     try {
       if (mode === 'login') await login(form.email, form.password)
       else await register(form)
     } catch (e) {
+      if (e instanceof ApiError && e.fieldErrors) setFieldErrors(e.fieldErrors)
       setError((e as Error).message)
     } finally {
       setBusy(false)
@@ -202,41 +222,68 @@ export function AccountScreen({ nav }: { nav: Nav }) {
   }
 
   return (
-    <View style={s.root}>
-      <View style={s.header}>
-        <Text style={s.h1}>{mode === 'login' ? 'Đăng nhập' : 'Tạo tài khoản'}</Text>
-        <Text style={s.muted}>
-          {mode === 'login'
-            ? 'Đăng nhập để theo dõi đơn hàng, đánh giá và khiếu nại.'
-            : 'Tạo tài khoản để lưu địa chỉ và theo dõi đơn hàng.'}
-        </Text>
-      </View>
-      <Card>
-        {mode === 'register' && (
-          <>
-            <Field label="Họ tên" value={form.name} onChangeText={(v) => setForm({ ...form, name: v })} />
-            <Field
-              label="Điện thoại"
-              value={form.phone}
-              onChangeText={(v) => setForm({ ...form, phone: v })}
-              keyboardType="phone-pad"
-            />
-          </>
-        )}
-        <Field
-          label="Email"
-          value={form.email}
-          onChangeText={(v) => setForm({ ...form, email: v })}
-          keyboardType="email-address"
-        />
-        <Field label="Mật khẩu" value={form.password} onChangeText={(v) => setForm({ ...form, password: v })} secureTextEntry />
-        <ErrorText message={error} />
-        <Button label={mode === 'login' ? 'Đăng nhập' : 'Đăng ký'} onPress={() => void submit()} busy={busy} />
-      </Card>
-      <Pressable accessibilityRole="button" onPress={() => setMode(mode === 'login' ? 'register' : 'login')} style={s.sample}>
-        <Text style={s.link}>{mode === 'login' ? 'Chưa có tài khoản? Đăng ký' : 'Đã có tài khoản? Đăng nhập'}</Text>
-      </Pressable>
-    </View>
+    <KeyboardAvoidingView
+      style={{ flex: 1 }}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      keyboardVerticalOffset={8}
+    >
+      <ScrollView
+        style={s.scroll}
+        contentContainerStyle={s.root}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+      >
+        <View style={s.header}>
+          <Text style={s.h1}>{mode === 'login' ? 'Đăng nhập' : 'Tạo tài khoản'}</Text>
+          <Text style={s.muted}>
+            {mode === 'login'
+              ? 'Đăng nhập để theo dõi đơn hàng, đánh giá và khiếu nại.'
+              : 'Tạo tài khoản để lưu địa chỉ và theo dõi đơn hàng.'}
+          </Text>
+        </View>
+        <Card>
+          {mode === 'register' && (
+            <>
+              <Field
+                label="Họ tên"
+                value={form.name}
+                onChangeText={edit('name')}
+                autoComplete="name"
+                error={fieldErrors?.name}
+              />
+              <Field
+                label="Điện thoại"
+                value={form.phone}
+                onChangeText={edit('phone')}
+                keyboardType="phone-pad"
+                error={fieldErrors?.phone}
+              />
+            </>
+          )}
+          <Field
+            label="Email"
+            value={form.email}
+            onChangeText={edit('email')}
+            keyboardType="email-address"
+            autoComplete="email"
+            error={fieldErrors?.email}
+          />
+          <Field
+            label="Mật khẩu"
+            value={form.password}
+            onChangeText={edit('password')}
+            secureTextEntry
+            autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+            error={fieldErrors?.password}
+          />
+          <ErrorText message={error} />
+          <Button label={mode === 'login' ? 'Đăng nhập' : 'Đăng ký'} onPress={() => void submit()} busy={busy} />
+        </Card>
+        <Pressable accessibilityRole="button" onPress={() => setMode(mode === 'login' ? 'register' : 'login')} style={s.sample}>
+          <Text style={s.link}>{mode === 'login' ? 'Chưa có tài khoản? Đăng ký' : 'Đã có tài khoản? Đăng nhập'}</Text>
+        </Pressable>
+      </ScrollView>
+    </KeyboardAvoidingView>
   )
 }
 

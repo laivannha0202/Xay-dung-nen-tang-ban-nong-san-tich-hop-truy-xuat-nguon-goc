@@ -293,7 +293,7 @@ export function HomeScreen({ nav }: { nav: Nav }) {
       <BottomSheet open={sheet} onClose={() => setSheet(false)} title="Chọn xã/phường nhận hàng">
         <SearchBar value={q} onChangeText={setQ} onSubmit={() => undefined} />
         <Text style={s.muted}>{wards ? `${shownWards.length} xã/phường` : 'Đang tải 104 xã/phường…'}</Text>
-        <ScrollView style={{ maxHeight: 340 }} keyboardShouldPersistTaps="handled">
+        <View>
           {shownWards.map((w) => (
             <Pressable
               key={w.code}
@@ -311,7 +311,7 @@ export function HomeScreen({ nav }: { nav: Nav }) {
             </Pressable>
           ))}
           {wards && shownWards.length === 0 && <Text style={s.muted}>Không tìm thấy xã/phường khớp.</Text>}
-        </ScrollView>
+        </View>
         <Text style={s.sheetHint}>AgriMarket giao toàn tỉnh Hưng Yên; địa chỉ chính xác nhập ở bước thanh toán.</Text>
       </BottomSheet>
     </ScrollView>
@@ -458,7 +458,7 @@ export function ProductListScreen({ nav, q, category }: { nav: Nav; q?: string; 
       </ScrollView>
 
       <BottomSheet open={sheet} onClose={() => setSheet(false)} title="Bộ lọc sản phẩm">
-        <ScrollView style={{ maxHeight: 420 }} keyboardShouldPersistTaps="handled">
+        <View>
           <Text style={s.filterLabel}>Danh mục</Text>
           <View style={s.chipRow}>
             <Pressable onPress={() => setDraft({ ...draft, category: '' })} accessibilityRole="button" style={[s.chip, !draft.category && s.chipOn]}>
@@ -508,7 +508,7 @@ export function ProductListScreen({ nav, q, category }: { nav: Nav; q?: string; 
             <Ionicons name={draft.inStock ? 'checkbox' : 'square-outline'} size={20} color={draft.inStock ? theme.primary : theme.muted} />
             <Text style={s.chipText}>Chỉ xem sản phẩm còn hàng</Text>
           </Pressable>
-        </ScrollView>
+        </View>
 
         <View style={s.sheetActions}>
           <Pressable onPress={() => setDraft(initial)} accessibilityRole="button" style={[s.pagerBtn, { flex: 1 }]}>

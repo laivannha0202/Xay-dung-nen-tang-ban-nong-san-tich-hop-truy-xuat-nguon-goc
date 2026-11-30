@@ -184,7 +184,7 @@ export function VoucherSheet({
 
   return (
     <BottomSheet open={open} onClose={onClose} title="Voucher AgriMarket">
-      <ScrollView style={s.sheetScroll} keyboardShouldPersistTaps="handled">
+      <>
         {current && (
           <View style={s.currentRow}>
             <Badge label={`Đang dùng ${current}`} />
@@ -223,7 +223,7 @@ export function VoucherSheet({
           </>
         )}
         <Text style={s.foot}>Giảm giá tính trên tiền hàng {vnd(subtotal)}. Phí giao không đổi theo voucher.</Text>
-      </ScrollView>
+      </>
     </BottomSheet>
   )
 }
@@ -282,7 +282,6 @@ const s = StyleSheet.create({
   actionGhost: { backgroundColor: theme.ivory },
   actionGhostText: { fontFamily: font[600], fontSize: 12, color: theme.primaryDark },
   actionOff: { opacity: 0.5 },
-  sheetScroll: { maxHeight: 460 },
   currentRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: space.sm },
   typedRow: { flexDirection: 'row', gap: space.sm, alignItems: 'center', marginBottom: space.sm },
   typedInput: {

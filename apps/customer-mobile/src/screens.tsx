@@ -509,12 +509,14 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
         <Text style={s.body}>
           {placed.code ? `Mã đơn ${placed.code}. ` : ''}Tồn kho đã được giữ chỗ theo lô hiển thị.
         </Text>
+        {/* Replace, don't push: a finished checkout must never sit under a Back press — that
+            would re-mount the form and could mint a second order. */}
         <Button
           label="Theo dõi đơn này"
           variant="secondary"
-          onPress={() => nav.push({ name: 'order', id: placed.id })}
+          onPress={() => nav.replace({ name: 'order', id: placed.id })}
         />
-        <Button label="Về trang đơn hàng" variant="ghost" onPress={() => nav.push({ name: 'orders' })} />
+        <Button label="Về trang đơn hàng" variant="ghost" onPress={() => nav.replace({ name: 'orders' })} />
       </Scroll>
     )
   }

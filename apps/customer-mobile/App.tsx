@@ -1,27 +1,27 @@
-import { useMemo, useState } from 'react'
-import {
-  ActivityIndicator,
-  Pressable,
-  SafeAreaView,
-  StatusBar,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from 'react-native'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ActivityIndicator, BackHandler, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import { StatusBar } from 'expo-status-bar'
+import { SafeAreaProvider, initialWindowMetrics, useSafeAreaInsets } from 'react-native-safe-area-context'
 import Ionicons from '@expo/vector-icons/Ionicons'
 import { useFonts } from 'expo-font'
+import {
+  HOME_STATE,
+  backRoute,
+  openTab,
+  pushRoute,
+  replaceTop,
+  type NavState,
+  type Route,
+  type Tab,
+} from '@agrimarket/core'
 import { AuthProvider, useAuth } from './src/auth'
 import { CartProvider, useCart } from './src/cart'
-import type { Nav, Route } from './src/nav'
+import type { Nav } from './src/nav'
 import { AccountScreen, ScanScreen } from './src/screens2'
 import { CartScreen, Screen } from './src/screens'
 import { HomeScreen, ProductListScreen } from './src/home'
 import { display, font, radius, theme } from './src/theme'
-import { BrandLogo } from './src/ui'
-
-/** `scan` is reachable from the header and the account menu, so it is not a tab. */
-type Tab = 'home' | 'catalog' | 'cart' | 'orders' | 'account' | 'scan'
+import { BottomSheet, BrandLogo, Button } from './src/ui'
 
 const TABS: Array<{ key: Tab; label: string; icon: keyof typeof Ionicons.glyphMap; active: keyof typeof Ionicons.glyphMap }> = [
   { key: 'home', label: 'Trang chủ', icon: 'home-outline', active: 'home' },
@@ -42,29 +42,77 @@ const FONTS = {
 
 function Shell() {
   const [fontsLoaded, fontError] = useFonts(FONTS)
-  const { booting } = useAuth()
+  const { user, booting } = useAuth()
   const { count, reload } = useCart()
-  const [tab, setTab] = useState<Tab>('home')
-  const [stack, setStack] = useState<Route[]>([])
+  const insets = useSafeAreaInsets()
+  const [navState, setNavState] = useState<NavState>(HOME_STATE)
   const [term, setTerm] = useState('')
+  const [exitAsk, setExitAsk] = useState(false)
+
+  // The system Back handler is registered once, so it must read the live state, not a capture.
+  const stateRef = useRef(navState)
+  stateRef.current = navState
+  const exitRef = useRef(exitAsk)
+  exitRef.current = exitAsk
+
+  const { tab, stack } = navState
+  const top = stack[stack.length - 1]
 
   const nav = useMemo<Nav>(
-    () => ({ push: (r) => setStack((s) => [...s, r]), pop: () => setStack((s) => s.slice(0, -1)) }),
+    () => ({
+      push: (r) => setNavState((s) => pushRoute(s, r)),
+      replace: (r) => setNavState((s) => replaceTop(s, r)),
+      pop: () => {
+        const next = backRoute(stateRef.current)
+        if (next) setNavState(next)
+        // Root of Home has nothing to pop to: the caller decides what to do instead.
+        return next !== null
+      },
+    }),
     [],
   )
 
-  const top = stack[stack.length - 1]
+  const goTab = useCallback(
+    (next: Tab) => {
+      setNavState((s) => openTab(s, next))
+      // Cart is shared with the web store, so re-read it whenever the user switches tabs.
+      void reload().catch(() => {})
+    },
+    [reload],
+  )
 
-  const openTab = (next: Tab) => {
-    setStack([])
-    setTab(next)
-    // Cart is shared with the web store, so re-read it whenever the user switches tabs.
-    void reload().catch(() => {})
-  }
+  // Android back: sheet → screen → Home tab; the app only closes on an explicit confirmation.
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (exitRef.current) {
+        setExitAsk(false)
+        return true
+      }
+      const next = backRoute(stateRef.current)
+      if (next) {
+        setNavState(next)
+        return true
+      }
+      setExitAsk(true)
+      return true
+    })
+    return () => sub.remove()
+  }, [])
+
+  // Signing out (or swapping accounts) drops every pushed screen so no private page survives.
+  const userId = user?.id ?? null
+  const lastUser = useRef(userId)
+  useEffect(() => {
+    if (lastUser.current === userId) return
+    lastUser.current = userId
+    setNavState(HOME_STATE)
+    setTerm('')
+    setExitAsk(false)
+  }, [userId])
 
   if (booting || !fontsLoaded) {
     return (
-      <SafeAreaView style={s.safe}>
+      <View style={[s.safe, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
         <View style={s.bootstrap}>
           <BrandLogo size={34} />
           {fontError ? (
@@ -78,17 +126,18 @@ function Shell() {
             </>
           )}
         </View>
-      </SafeAreaView>
+      </View>
     )
   }
 
   return (
-    <SafeAreaView style={s.safe}>
-      <StatusBar barStyle="dark-content" />
-      <View style={s.header}>
+    <View style={[s.safe, { paddingLeft: insets.left, paddingRight: insets.right }]}>
+      <StatusBar style="dark" />
+      {/* The header owns the status-bar inset, so nothing ever sits under the clock or the notch. */}
+      <View style={[s.header, { paddingTop: insets.top + 6 }]}>
         {top ? (
           <View style={s.barRow}>
-            <Pressable onPress={nav.pop} accessibilityRole="button" accessibilityLabel="Quay lại" style={s.backBtn} hitSlop={8}>
+            <Pressable onPress={() => nav.pop()} accessibilityRole="button" accessibilityLabel="Quay lại" style={s.backBtn} hitSlop={8}>
               <Ionicons name="chevron-back" size={20} color={theme.text} />
               <Text style={s.back}>Quay lại</Text>
             </Pressable>
@@ -102,19 +151,19 @@ function Shell() {
               </View>
               <View style={s.headerActions}>
                 <Pressable
-                  onPress={() => openTab('scan')}
+                  onPress={() => nav.push({ name: 'scan' })}
                   accessibilityRole="button"
                   accessibilityLabel="Quét mã QR truy xuất"
-                  hitSlop={8}
+                  hitSlop={6}
                   style={s.iconBtn}
                 >
                   <Ionicons name="qr-code-outline" size={20} color={theme.text} />
                 </Pressable>
                 <Pressable
-                  onPress={() => openTab('cart')}
+                  onPress={() => goTab('cart')}
                   accessibilityRole="button"
                   accessibilityLabel={`Giỏ hàng, ${count} sản phẩm`}
-                  hitSlop={8}
+                  hitSlop={6}
                   style={s.iconBtn}
                 >
                   <Ionicons name="cart-outline" size={21} color={theme.text} />
@@ -158,6 +207,8 @@ function Shell() {
       <View style={{ flex: 1 }}>
         {top?.name === 'products' ? (
           <ProductListScreen nav={nav} q={top.q} category={top.category} />
+        ) : top?.name === 'scan' ? (
+          <ScanScreen nav={nav} />
         ) : top ? (
           <Screen nav={nav} route={top} />
         ) : tab === 'home' ? (
@@ -166,8 +217,6 @@ function Shell() {
           <ProductListScreen nav={nav} />
         ) : tab === 'cart' ? (
           <CartScreen nav={nav} />
-        ) : tab === 'scan' ? (
-          <ScanScreen nav={nav} />
         ) : tab === 'orders' ? (
           <Screen nav={nav} route={{ name: 'orders' }} />
         ) : (
@@ -175,7 +224,8 @@ function Shell() {
         )}
       </View>
 
-      <View style={s.tabbar}>
+      {/* Background runs into the gesture bar; the labels stay above it. */}
+      <View style={[s.tabbar, { paddingBottom: Math.max(insets.bottom, 6) }]}>
         {TABS.map((t) => {
           const on = tab === t.key && !top
           return (
@@ -184,7 +234,7 @@ function Shell() {
               accessibilityRole="tab"
               accessibilityState={{ selected: on }}
               accessibilityLabel={t.label}
-              onPress={() => openTab(t.key)}
+              onPress={() => goTab(t.key)}
               style={s.tab}
             >
               <View>
@@ -195,22 +245,30 @@ function Shell() {
                   </View>
                 )}
               </View>
-              <Text style={[s.tabText, on && s.tabActive]}>{t.label}</Text>
+              <Text style={[s.tabText, on && s.tabActive]} numberOfLines={1}>{t.label}</Text>
             </Pressable>
           )
         })}
       </View>
-    </SafeAreaView>
+
+      <BottomSheet open={exitAsk} onClose={() => setExitAsk(false)} title="Thoát AgriMarket?">
+        <Text style={s.exitHint}>Bạn đang ở Trang chủ. Thoát ứng dụng hay tiếp tục mua sắm?</Text>
+        <Button label="Tiếp tục mua sắm" variant="secondary" onPress={() => setExitAsk(false)} />
+        <Button label="Thoát ứng dụng" icon="exit-outline" onPress={() => BackHandler.exitApp()} />
+      </BottomSheet>
+    </View>
   )
 }
 
 export default function App() {
   return (
-    <AuthProvider>
-      <CartProvider>
-        <Shell />
-      </CartProvider>
-    </AuthProvider>
+    <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+      <AuthProvider>
+        <CartProvider>
+          <Shell />
+        </CartProvider>
+      </AuthProvider>
+    </SafeAreaProvider>
   )
 }
 
@@ -221,21 +279,21 @@ const s = StyleSheet.create({
   header: {
     gap: 8,
     paddingHorizontal: 12,
-    paddingTop: 6,
     paddingBottom: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: theme.border,
     backgroundColor: theme.surface,
   },
-  barRow: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 32 },
-  brandRow: { flexDirection: 'row', alignItems: 'center', gap: 7 },
+  barRow: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 34 },
+  brandRow: { flexDirection: 'row', alignItems: 'center', gap: 7, flexShrink: 1 },
   brand: { fontSize: 17, fontFamily: display, color: theme.text, letterSpacing: -0.2 },
   headerActions: { flexDirection: 'row', alignItems: 'center', gap: 4, marginLeft: 'auto' },
-  iconBtn: { width: 34, height: 34, alignItems: 'center', justifyContent: 'center' },
+  // 44 pt target on a 34 pt icon, so the QR and cart buttons are easy to hit without crowding.
+  iconBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   cartBadge: {
     position: 'absolute',
-    top: 1,
-    right: 0,
+    top: 5,
+    right: 4,
     minWidth: 16,
     height: 16,
     paddingHorizontal: 3,
@@ -267,7 +325,7 @@ const s = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  backBtn: { flexDirection: 'row', alignItems: 'center', gap: 2, marginLeft: -4 },
+  backBtn: { flexDirection: 'row', alignItems: 'center', gap: 2, marginLeft: -4, minHeight: 44 },
   back: { fontSize: 15, color: theme.text, fontFamily: font[600] },
   tabbar: {
     flexDirection: 'row',
@@ -275,7 +333,7 @@ const s = StyleSheet.create({
     borderTopColor: theme.border,
     backgroundColor: theme.surface,
   },
-  tab: { flex: 1, paddingTop: 8, paddingBottom: 8, alignItems: 'center', gap: 3, minHeight: 54 },
+  tab: { flex: 1, paddingTop: 8, paddingBottom: 4, alignItems: 'center', gap: 3, minHeight: 50 },
   tabText: { fontSize: 10.5, color: theme.muted, fontFamily: font[500] },
   tabActive: { color: theme.primary, fontFamily: font[700] },
   tabBadge: {
@@ -291,4 +349,5 @@ const s = StyleSheet.create({
     justifyContent: 'center',
   },
   tabBadgeText: { color: theme.white, fontSize: 10, fontFamily: font[700] },
+  exitHint: { fontSize: 14, lineHeight: 20, color: theme.muted, fontFamily: font[400], marginBottom: 12 },
 })
