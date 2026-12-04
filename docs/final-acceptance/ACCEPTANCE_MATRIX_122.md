@@ -9,7 +9,7 @@ Nguồn chuẩn (giữ nguyên mã và câu chữ yêu cầu gốc):
 |---|---|---|---|---|---|
 | Admin Web (ADM-01…13) | 64 | 64 | 0 | 0 | 0 |
 | Customer Web (CUS-01…12) | 58 | 56 | 2 | 0 | 0 |
-| Customer App native (cùng 58 mã) | 58 | — | — | 58 | 0 |
+| Customer App native (cùng 58 mã) | 58 | — | — | 58 (môi trường READY, chờ thiết bị) | 0 |
 | **P1 theo tầng API/Web** | **122** | **120** | **2** | **0** | **0** |
 
 - `PASS` = hành vi đã chạy thật và có bằng chứng (test, kịch bản nghiệm thu, phép thử bảo mật hoặc
@@ -23,8 +23,8 @@ Nguồn chuẩn (giữ nguyên mã và câu chữ yêu cầu gốc):
 
 | Mã | Phần đạt | Phần chưa đạt | Cách đóng |
 |---|---|---|---|
-| `CUS-09-06` | Web mở `/t/<token>` trực tiếp từ camera hệ thống; mã nguồn native có màn hình từ chối quyền + ô nhập mã tay | Chưa chạy trên thiết bị Android/iOS thật | `NATIVE_TESTING_GUIDE.md` bước 16 |
-| `CUS-11-06` | Lô recall: cảnh báo, hướng dẫn liên hệ, link khiếu nại; câu "đã hoàn tiền" chỉ xuất hiện khi refund `COMPLETED` | Nhánh hiển thị trên app native chưa chạy | `NATIVE_TESTING_GUIDE.md` bước 24 |
+| `CUS-09-06` | Web mở `/t/<token>` trực tiếp từ camera hệ thống; mã nguồn native có màn hình từ chối quyền + ô nhập mã tay | Chưa chạy trên thiết bị Android/iOS thật | `NATIVE_TESTING_GUIDE.md` bước 16 — môi trường sẵn sàng, QR `qr/lot-normal.png`, kết quả payload `demo-cam-sanh` đã xác nhận |
+| `CUS-11-06` | Lô recall: cảnh báo, hướng dẫn liên hệ, link khiếu nại; câu "đã hoàn tiền" chỉ xuất hiện khi refund `COMPLETED` | Nhánh hiển thị trên app native chưa chạy | `NATIVE_TESTING_GUIDE.md` bước 24 — **đã bổ sung** hướng dẫn liên hệ + nút khiếu nại trong `TraceScreen` (`screens2`/`screens.tsx`), payload `LO-2026-0022` đã xác nhận `alert.level=RECALL`; chờ ảnh thiết bị |
 
 ## 3. Bản đồ bằng chứng dùng chung
 
@@ -44,4 +44,5 @@ Nguồn chuẩn (giữ nguyên mã và câu chữ yêu cầu gốc):
 - Mục kho/lô/giá/đơn có kiểm trạng thái trước/sau và ca âm: reserved trước/sau khi đặt, `on_hand`
   không đổi khi đặt nhưng giảm khi xuất, `OUT_OF_STOCK` 409, thu hoạch sớm 422, công khai thiếu
   kiểm nghiệm 422, lô thu hồi không còn bán được.
-- Mobile: chỉ phần web/bundle được tính; native ghi `BLOCKED`.
+- Mobile: phần web/bundle được tính; native đã có môi trường READY (Expo SDK 58, API `0.0.0.0`,
+  QR ba lô) nhưng **chưa có ảnh thiết bị** nên vẫn ghi `BLOCKED` — không cộng vào PASS.

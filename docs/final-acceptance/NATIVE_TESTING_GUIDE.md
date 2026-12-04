@@ -1,23 +1,25 @@
 # Hướng dẫn kiểm thử app native (Android / iOS)
 
-Trạng thái hiện tại của phần native: **BLOCKED** — máy chạy kiểm toán không có thiết bị thật,
-emulator hay Xcode. Tài liệu này là đường chạy để chuyển các mục đó sang PASS.
+Trạng thái hiện tại của phần native: **READY — chờ thiết bị**. Môi trường đã chuẩn bị xong theo
+[`NATIVE_ENV_READY.md`](NATIVE_ENV_READY.md): Expo SDK 58 (tương thích Expo Go), API bind `0.0.0.0`,
+`EXPO_PUBLIC_API_BASE`/`EXPO_PUBLIC_WEB_BASE` trỏ IP LAN `192.168.100.226`, PostgreSQL 5544 giữ nguyên
+dữ liệu (không seed lại).
 
 Bundle web (Metro) **không** tính là kiểm thử native.
 
 ## 0. Chuẩn bị
 
-```bash
-# API và DB phải sống trước
-pnpm db:up
-cd apps/api && npx tsx src/scripts/migrate.ts && npx tsx src/scripts/seed.ts
+Toàn bộ dịch vụ đã được khởi động sẵn. Mã QR nằm ở `docs/final-acceptance/qr/`:
 
-# IP LAN của máy chạy API (điện thoại không dùng được 127.0.0.1)
-ipconfig | findstr IPv4
-```
+| Việc | Lệnh / mã |
+|---|---|
+| Mở app | quét `qr/expo.png` bằng **Expo Go** |
+| Lô bình thường | `qr/lot-normal.png` → `demo-cam-sanh` |
+| Lô hết hạn | `qr/lot-expired.png` → `demo-ca-chua-het-han` |
+| Lô bị thu hồi | `qr/lot-recalled.png` → token `0HttkdZIgOUT_HdEBZdMO3Y0tNcMSpl6` |
 
-Sửa `apps/customer-mobile/app.json` → `expo.extra.apiBase` thành `http://<IP-LAN>:4000/api/v1`,
-`webBase` thành `http://<IP-LAN>:3000`. Tài khoản test: `khach1@example.com / Khach@123456`.
+Kiểm mạng trước khi quét: mở `http://192.168.100.226:4000/api/v1/health` trên điện thoại phải thấy
+`{"status":"ok"}`. Tài khoản test: `khach1@example.com / Khach@123456`.
 
 ## 1. Cài và chạy
 

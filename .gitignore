@@ -25,6 +25,7 @@ apps/api/assets/*.pdf
 .env
 .env.local
 apps/*/.env
+apps/api/.env.bak
 !apps/*/.env.example
 
 # OS
