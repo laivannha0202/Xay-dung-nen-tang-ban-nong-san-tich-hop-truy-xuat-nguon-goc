@@ -6,6 +6,7 @@
  *   pnpm --filter @agrimarket/api exec tsx src/scripts/seed-demo-catalog.ts
  */
 import { one, pool, q } from '../db.js'
+import { config } from '../config.js'
 import { ensureFarm, type FarmKey } from './demo-farms.js'
 
 const day = 86_400_000
@@ -78,6 +79,7 @@ const METRICS = [
 ]
 
 async function main() {
+  if (config.isProd) throw new Error('Demo seed is disabled in production')
   const admin = await one<{ id: string }>(`SELECT id FROM users WHERE role='ADMIN' ORDER BY created_at LIMIT 1`)
   if (!admin) throw new Error('No ADMIN user: run the normal seed first.')
 

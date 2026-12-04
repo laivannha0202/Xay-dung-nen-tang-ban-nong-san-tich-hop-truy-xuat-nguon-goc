@@ -1,5 +1,6 @@
 import PDFDocument from 'pdfkit'
 import QRCode from 'qrcode'
+import type { TraceAlert, TracePayload as PublicTrace } from '@agrimarket/core'
 import { config } from '../config.js'
 
 
@@ -47,7 +48,8 @@ export interface TracePayload {
     metrics: { metric: string; measured_value: string; unit: string; reference_limit: string; result: string }[]
   }[]
   certificates: { type: string; number: string; issuer: string; valid_from: string; valid_until: string | null }[]
-  alert: { level: string; title: string; message: string } | null
+  alert: TraceAlert | null
+  qr_status: PublicTrace['qr_status']
   recall: { reason: string | null; severity: string | null; started_at: string | null } | null
 }
 
@@ -110,6 +112,10 @@ export async function renderTracePdf(trace: TracePayload, token: string): Promis
     doc.fillColor('#b00020').fontSize(11).text(`${trace.alert.title}`)
     doc.fontSize(9).fillColor('#b00020').text(trace.alert.message)
     doc.fillColor('#000').moveDown(0.6)
+  }
+  if (trace.qr_status !== 'ACTIVE') {
+    doc.fillColor('#b00020').fontSize(10)
+      .text(trace.qr_status === 'REPLACED' ? 'Tem này đã được thay thế.' : 'Tem này đã bị vô hiệu hóa.')
   }
 
   // Demo rows must never read as a verified audit trail.

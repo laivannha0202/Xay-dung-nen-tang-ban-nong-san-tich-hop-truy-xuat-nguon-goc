@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
+import { cancelOrder } from '../services/orderCancellation.js'
 import { one, q, tx, txq } from '../db.js'
 import { parse, pagination } from '../lib/validate.js'
 import { requireCustomer, requireUser } from '../lib/auth.js'
@@ -15,7 +16,6 @@ import {
   type Quote,
   nextOrderCode,
   quoteVersion,
-  releaseAllocations,
   shipFeeFor,
 } from '../services/pricing.js'
 import {
@@ -528,7 +528,7 @@ export async function customerRoutes(app: FastifyInstance) {
     const lines = await q(
       `SELECT l.*, jsonb_agg(jsonb_build_object(
                 'id', a.id, 'batch_code', b.code, 'batch_id', a.batch_id,
-                'qr_token', (SELECT token FROM qr_codes WHERE batch_id = a.batch_id),
+                'qr_token', (SELECT token FROM qr_codes WHERE batch_id = a.batch_id AND status='ACTIVE'),
                 'expiry_date', b.expiry_date, 'safety_status', b.safety_status,
                 'reserved_qty', a.reserved_qty, 'shipped_qty', a.shipped_qty,
                 'status', a.status, 'unit_price_vnd', a.unit_price_vnd, 'discount_vnd', a.discount_vnd,
@@ -556,6 +556,10 @@ export async function customerRoutes(app: FastifyInstance) {
     )
     const refunds = await q(`SELECT * FROM refund_requests WHERE order_id = $1 ORDER BY created_at DESC`, [orderId])
     const shipment = await one(`SELECT * FROM shipments WHERE order_id = $1`, [orderId])
+    const batchChange = await one<{ occurred_at: string }>(
+      `SELECT created_at AS occurred_at FROM audit_logs WHERE entity_type='order' AND entity_id=$1
+        AND action='order.reallocated' ORDER BY created_at DESC LIMIT 1`, [orderId],
+    )
     const shipped = lines.flatMap((l) => {
       const allocs = (l.allocations ?? []) as { shipped_qty: number; safety_status: string; batch_code: string }[]
       return allocs.filter((a) => a.shipped_qty > 0)
@@ -567,6 +571,7 @@ export async function customerRoutes(app: FastifyInstance) {
       refunds,
       shipment,
       has_shipped: shipped.length > 0,
+      batch_changed_at: batchChange?.occurred_at ?? null,
       recalled_batches: shipped.filter((a) => a.safety_status === 'RECALLED').map((a) => a.batch_code),
     }
   }
@@ -619,39 +624,7 @@ export async function customerRoutes(app: FastifyInstance) {
     const { id } = parse(z.object({ id: z.string().uuid() }), req.params)
     const body = parse(z.object({ reason: z.string().trim().min(3, 'Vui lòng nhập lý do hủy').max(300) }), req.body)
 
-    return tx(async (c) => {
-      const orders = await txq<{ id: string; status: string; payment_status: string; total_vnd: number }>(
-        c,
-        `SELECT id, status, payment_status, total_vnd FROM orders WHERE id = $1 AND customer_id = $2 FOR UPDATE`,
-        [id, s.sub],
-      )
-      const order = orders[0]
-      if (!order) throw errors.notFound('đơn hàng')
-      if (order.status === 'CANCELLED') return { status: 'CANCELLED', already: true }
-      if (order.status === 'SHIPPING' || order.status === 'DELIVERED' || order.status === 'COMPLETED') {
-        throw new AppError(409, 'ORDER_NOT_CANCELLABLE', 'Đơn đã xuất kho, không thể hủy. Vui lòng gửi khiếu nại/đổi trả.')
-      }
-      const shipped = await txq<{ n: number }>(
-        c,
-        `SELECT COUNT(*)::int AS n FROM order_line_allocations a JOIN order_lines l ON l.id = a.order_line_id
-          WHERE l.order_id = $1 AND a.shipped_qty > 0`,
-        [id],
-      )
-      if ((shipped[0]?.n ?? 0) > 0) {
-        throw new AppError(409, 'ORDER_NOT_CANCELLABLE', 'Đơn đã xuất kho, không thể hủy.')
-      }
-      const released = await releaseAllocations(c, id, 'CANCELLED')
-      await txq(c, `UPDATE orders SET status='CANCELLED', cancel_reason=$2, updated_at=now() WHERE id=$1`, [id, body.reason])
-      if (order.payment_status === 'PAID') {
-        await txq(
-          c,
-          `INSERT INTO refund_requests (order_id, amount_vnd, reason, status) VALUES ($1,$2,$3,'PENDING')`,
-          [id, order.total_vnd, `Hủy đơn: ${body.reason}`],
-        )
-      }
-      await audit(c, s.sub, 'order.cancelled', 'order', id, body.reason, { status: order.status }, { status: 'CANCELLED' })
-      return { status: 'CANCELLED', released_allocations: released }
-    })
+    return tx((c) => cancelOrder(c, id, s.sub, body.reason, s.sub))
   })
   /**
    * "Buy again" from a past order. Prices, stock and product status are re-read now —
@@ -747,21 +720,32 @@ export async function customerRoutes(app: FastifyInstance) {
       req.body,
     )
     const code = await tx(async (c) => {
+      let orderId = body.order_id ?? null
       if (body.order_id) {
         const owned = await txq(c, `SELECT id FROM orders WHERE id = $1 AND customer_id = $2`, [body.order_id, s.sub])
         if (owned.length === 0) throw errors.notFound('đơn hàng')
       }
       if (body.order_line_id) {
-        const ownedLine = await txq(
+        const [ownedLine] = await txq<{ order_id: string }>(
           c,
-          `SELECT 1 FROM order_lines l JOIN orders o ON o.id = l.order_id WHERE l.id = $1 AND o.customer_id = $2`,
+          `SELECT l.order_id FROM order_lines l JOIN orders o ON o.id = l.order_id WHERE l.id = $1 AND o.customer_id = $2`,
           [body.order_line_id, s.sub],
         )
-        if (ownedLine.length === 0) throw errors.notFound('dòng đơn hàng')
+        if (!ownedLine) throw errors.notFound('dòng đơn hàng')
+        if (orderId && orderId !== ownedLine.order_id) throw errors.invalid('Dòng sản phẩm không thuộc đơn đã chọn.')
+        orderId = ownedLine.order_id
       }
       if (body.batch_id) {
-        const b = await txq(c, `SELECT 1 FROM batches WHERE id = $1`, [body.batch_id])
-        if (b.length === 0) throw errors.notFound('lô hàng')
+        if (orderId) {
+          const related = await txq(c, `SELECT 1 FROM order_line_allocations a JOIN order_lines l ON l.id=a.order_line_id
+            WHERE a.batch_id=$1 AND l.order_id=$2 AND ($3::uuid IS NULL OR l.id=$3) AND a.shipped_qty>0 LIMIT 1`,
+            [body.batch_id, orderId, body.order_line_id ?? null])
+          if (related.length === 0) throw errors.invalid('Lô này chưa được giao theo dòng sản phẩm hoặc đơn đã chọn.')
+        } else {
+          const b = await txq(c, `SELECT 1 FROM batches WHERE id=$1
+            AND (publication_status='PUBLISHED' OR (published_at IS NOT NULL AND safety_status='RECALLED'))`, [body.batch_id])
+          if (b.length === 0) throw errors.notFound('lô hàng')
+        }
       }
       // Same atomic counter as orders; the seed still carries the legacy KN-2026-0001.
       const seq = await txq<{ n: number }>(
@@ -776,7 +760,7 @@ export async function customerRoutes(app: FastifyInstance) {
         c,
         `INSERT INTO complaints (code, customer_id, order_id, order_line_id, batch_id, type, description)
          VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-        [ccode, s.sub, body.order_id ?? null, body.order_line_id ?? null, body.batch_id ?? null, body.type, body.description],
+        [ccode, s.sub, orderId, body.order_line_id ?? null, body.batch_id ?? null, body.type, body.description],
       )
       for (const f of body.files ?? []) {
         const owned = await txq<{ mime: string }>(

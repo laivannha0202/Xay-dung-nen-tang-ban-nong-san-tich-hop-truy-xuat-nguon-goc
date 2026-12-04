@@ -184,6 +184,8 @@ export interface Order {
   address_snapshot: Record<string, string>
   lines: OrderLine[]
   recalled_batches?: string[]
+  needs_reallocation?: boolean
+  batch_changed_at?: string | null
   events?: Array<{ status: string; occurred_at: string; note?: string | null }>
   /** Sum of every receipt, not one arbitrary row: what COD can no longer collect. */
   payment?: { paid_vnd: number; is_paid: boolean; paid_at: string | null; method: string | null } | null
@@ -245,6 +247,14 @@ export interface SessionUser {
   status: string
   name: string | null
   phone: string | null
+}
+
+export interface TraceAlert {
+  level: 'RECALL' | 'HOLD' | 'FAILED' | 'EXPIRED' | 'UNAVAILABLE' | 'NEAR_EXPIRY' | 'DEMO'
+  title: string
+  message: string
+  reason?: string
+  effective_at: string | null
 }
 
 export interface TracePayload {
@@ -312,6 +322,7 @@ export interface TracePayload {
     valid_until: string | null
     scope: string | null
   }>
-  alert: string | null
-  recall: { reason: string; recalled_at: string } | null
+  alert: TraceAlert | null
+  qr_status: 'ACTIVE' | 'REPLACED' | 'REVOKED'
+  recall: { reason: string | null; severity: string | null; started_at: string | null } | null
 }

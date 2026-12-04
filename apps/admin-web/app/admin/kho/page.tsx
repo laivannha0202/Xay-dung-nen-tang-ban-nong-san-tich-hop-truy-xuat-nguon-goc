@@ -3,7 +3,7 @@ import { PageHeader, SectionHeader, Kpi, StatusPill, EmptyState, Badge, Icon } f
 import { authCookie } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
 import { qty, dateVN, dateTimeVN } from '@/lib/format'
-import { CreateForm, Field } from '@/components/admin-kit'
+import { Act, CreateForm, Field } from '@/components/admin-kit'
 import { Toolbar } from '@/components/toolbar'
 
 interface Inv {
@@ -38,8 +38,16 @@ interface Movement {
   order_code: string | null
 }
 
-interface Warehouse { id: string; code: string; name: string; address: string; batch_count: number }
+interface Warehouse { id: string; code: string; name: string; address: string; batch_count: number; status: string }
 interface Batch { id: string; code: string; product_name: string; unit: string }
+interface StockCount {
+  id: string; batch_code: string; warehouse_code: string; unit: string; counted_qty: number
+  on_hand_snapshot: number; approved_at: string | null; counted_at: string; stale: boolean
+}
+interface StockDifference {
+  batch_id: string; warehouse_id: string; batch_code: string; warehouse_code: string; unit: string
+  on_hand_qty: number | null; ledger_qty: number; reserved_qty: number | null; allocated_qty: number
+}
 
 const QUALITY_LABEL: Record<string, string> = { PASS: 'Đạt', FAIL: 'Không đạt', PENDING: 'Chờ kết luận' }
 const SAFETY_LABEL: Record<string, string> = { NORMAL: 'Bình thường', HOLD: 'Tạm giữ', RECALLED: 'Thu hồi' }
@@ -57,11 +65,13 @@ export default async function AdminInventory({
   if (sp.search) qs.set('search', sp.search)
   if (sp.expiring) qs.set('expiring_within_days', sp.expiring)
   if (sp.low === '1') qs.set('low_only', 'true')
-  const [inv, warehouses, batches, movements] = await Promise.all([
+  const [inv, warehouses, batches, movements, counts, mismatches] = await Promise.all([
     serverFetch<Inv[]>(`/admin/inventory?${qs.toString()}`, cookie),
     serverFetch<Warehouse[]>('/admin/warehouses', cookie),
     serverFetch<{ data: Batch[] }>('/admin/batches?pageSize=100', cookie),
     serverFetch<{ data: Movement[] }>('/admin/stock/movements?pageSize=20', cookie),
+    serverFetch<StockCount[]>('/admin/stock/counts', cookie),
+    serverFetch<StockDifference[]>('/admin/stock/reconciliation', cookie),
   ])
 
   const rows = inv ?? []
@@ -69,6 +79,9 @@ export default async function AdminInventory({
   const lowCount = rows.filter((i) => i.is_low).length
   const expired = rows.filter((i) => i.is_expired).length
   const movementsRows = movements?.data ?? []
+  const activeWarehouses = (warehouses ?? []).filter((w) => w.status === 'ACTIVE')
+    .map((w) => ({ value: w.id, label: `${w.code} — ${w.name}` }))
+  const batchOptions = (batches?.data ?? []).map((b) => ({ value: b.id, label: `${b.code} — ${b.product_name}` }))
 
   return (
     <div className="space-y-5">
@@ -119,6 +132,7 @@ export default async function AdminInventory({
         <div className="grid items-start gap-4 lg:grid-cols-2">
           <CreateForm
             path="/admin/stock/receipts"
+            requestKeyField="receipt_key"
             title="Nhập kho"
             submitLabel="Ghi nhận nhập kho"
             fields={
@@ -153,7 +167,60 @@ export default async function AdminInventory({
               </>
             }
           />
+          <CreateForm path="/admin/stock/transfers" title="Điều chuyển kho" requestKeyField="transfer_key"
+            fields={<>
+              <Field label="Kho đi" name="from_warehouse_id" required options={activeWarehouses} />
+              <Field label="Kho đến" name="to_warehouse_id" required options={activeWarehouses} />
+              <Field label="Lô hàng" name="batch_id" required options={batchOptions} />
+              <Field label="Số lượng" name="quantity" type="number" step="0.001" required />
+              <Field label="Lý do điều chuyển" name="reason" required />
+            </>} />
+          <CreateForm path="/admin/stock/counts" title="Ghi nhận kiểm kê"
+            fields={<>
+              <Field label="Kho kiểm kê" name="warehouse_id" required options={activeWarehouses} />
+              <Field label="Lô kiểm kê" name="batch_id" required options={batchOptions} />
+              <Field label="Số lượng đếm thực tế" name="counted_qty" type="number" step="0.001" required />
+              <Field label="Ghi chú kiểm kê" name="reason" required />
+            </>} />
         </div>
+      </section>
+
+      <section className="card-pad space-y-3">
+        <SectionHeader title="Phiếu kiểm kê gần đây" />
+        {!counts && <p className="error-text">Không tải được phiếu kiểm kê.</p>}
+        {counts?.length === 0 && <p className="text-sm text-ink-500">Chưa có phiếu kiểm kê.</p>}
+        {counts?.map((c) => (
+          <div key={c.id} className="flex flex-wrap items-center gap-2 border-b border-ink-100 pb-2 text-sm">
+            <strong>{c.batch_code} · {c.warehouse_code}</strong>
+            <span>Sổ kho {qty(c.on_hand_snapshot)} · kiểm đếm {qty(c.counted_qty)} {c.unit}</span>
+            <span>{dateTimeVN(c.counted_at)}</span>
+            {c.approved_at ? <Badge tone="success">Đã duyệt</Badge> : c.stale ? <Badge tone="warning">Cần kiểm lại</Badge> :
+              <Act path={`/admin/stock/counts/${c.id}/approve`} label="Duyệt kiểm kê" className="btn-secondary btn-sm"
+                confirmText="Duyệt và ghi chênh lệch kiểm kê vào sổ kho?" />}
+          </div>
+        ))}
+      </section>
+
+      <section className="card-pad overflow-x-auto">
+        <SectionHeader title="Đối soát tồn kho" hint="So sánh tồn vật lý với sổ biến động và tồn giữ chỗ với phân bổ đang mở." />
+        {!mismatches && <p className="error-text">Không tải được dữ liệu đối soát.</p>}
+        {mismatches?.length === 0 && <p className="text-sm text-ink-600">Tồn khớp sổ kho và phân bổ.</p>}
+        {!!mismatches?.length && (
+          <table className="table-base">
+            <thead><tr><th>Lô</th><th>Kho</th><th>Tồn hệ thống</th><th>Theo sổ kho</th><th>Đang giữ</th><th>Theo phân bổ</th></tr></thead>
+            <tbody>
+              {mismatches.map((m) => (
+                <tr key={`${m.batch_id}-${m.warehouse_id}`}>
+                  <td>{m.batch_code}</td><td>{m.warehouse_code}</td>
+                  <td>{m.on_hand_qty === null ? 'Thiếu bản ghi' : `${qty(m.on_hand_qty)} ${m.unit}`}</td>
+                  <td>{qty(m.ledger_qty)} {m.unit}</td>
+                  <td>{m.reserved_qty === null ? 'Thiếu bản ghi' : `${qty(m.reserved_qty)} ${m.unit}`}</td>
+                  <td>{qty(m.allocated_qty)} {m.unit}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </section>
 
       <section>

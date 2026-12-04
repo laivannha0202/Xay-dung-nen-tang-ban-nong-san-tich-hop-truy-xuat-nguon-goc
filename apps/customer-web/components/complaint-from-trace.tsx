@@ -17,12 +17,13 @@ const TYPES = [
  * Complaint raised straight from a trace page (CUS-09-05). The batch is bound
  * from the QR the shopper scanned, never guessed.
  */
-export function ComplaintFromTrace({ batchId, batchCode }: { batchId: string; batchCode: string }) {
+export function ComplaintFromTrace({ batchId, batchCode, token }: { batchId: string; batchCode: string; token: string }) {
   const [type, setType] = useState<string>('SUSPECTED_FAKE')
   const [description, setDescription] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [code, setCode] = useState<string | null>(null)
+  const [photo, setPhoto] = useState<File | null>(null)
 
   if (code) {
     return (
@@ -38,7 +39,7 @@ export function ComplaintFromTrace({ batchId, batchCode }: { batchId: string; ba
         </div>
         <div className="mt-3 flex flex-wrap gap-2">
           <Link href="/tai-khoan/khieu-nai" className="btn-secondary">Xem khiếu nại</Link>
-          <Link href={`/t/${batchCode}`} className="btn-ghost">Về trang truy xuất</Link>
+          <Link href={`/t/${encodeURIComponent(token)}`} className="btn-ghost">Về trang truy xuất</Link>
         </div>
       </div>
     )
@@ -49,13 +50,20 @@ export function ComplaintFromTrace({ batchId, batchCode }: { batchId: string; ba
     setBusy(true)
     setError(null)
     try {
+      const files: Array<{ url: string }> = []
+      if (photo) {
+        if (photo.size > 8 * 1024 * 1024) throw new Error('Ảnh đính kèm tối đa 8 MB.')
+        const form = new FormData()
+        form.append('file', photo)
+        files.push(await api<{ url: string }>('/uploads', { method: 'POST', body: form }))
+      }
       const res = await api<{ code: string }>('/me/complaints', {
         method: 'POST',
-        body: JSON.stringify({ batch_id: batchId, type, description }),
+        body: JSON.stringify({ batch_id: batchId, type, description, files }),
       })
       setCode(res.code)
     } catch (err) {
-      setError(err instanceof ApiFailure ? err.payload.message : 'Không gửi được khiếu nại.')
+      setError(err instanceof ApiFailure ? err.payload.message : err instanceof Error ? err.message : 'Không gửi được khiếu nại.')
     } finally {
       setBusy(false)
     }
@@ -84,6 +92,11 @@ export function ComplaintFromTrace({ batchId, batchCode }: { batchId: string; ba
           placeholder="Mô tả cụ thể vấn đề bạn gặp (tối thiểu 10 ký tự)."
         />
         <p className="hint">Càng chi tiết càng giúp bộ phận hỗ trợ xử lý nhanh.</p>
+      </div>
+      <div>
+        <label className="label" htmlFor="cp-photo">Ảnh đính kèm (JPG hoặc PNG)</label>
+        <input id="cp-photo" type="file" accept="image/jpeg,image/png" disabled={busy}
+          onChange={(e) => setPhoto(e.currentTarget.files?.[0] ?? null)} />
       </div>
       {error && <Alert tone="danger"><span role="alert">{error}</span></Alert>}
       <button className="btn-primary" disabled={busy}>{busy ? 'Đang gửi…' : 'Gửi khiếu nại'}</button>

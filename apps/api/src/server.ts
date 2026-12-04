@@ -13,6 +13,7 @@ import { customerRoutes } from './routes/customer.js'
 import { adminRoutes } from './routes/admin.js'
 import { adminOpsRoutes } from './routes/adminOps.js'
 import { uploadRoutes } from './routes/uploads.js'
+import { warehouseRoutes } from './routes/warehouse.js'
 
 export async function buildApp() {
   const app = Fastify({
@@ -20,7 +21,7 @@ export async function buildApp() {
       level: config.isProd ? 'info' : 'warn',
       redact: ['req.headers.authorization', 'req.headers.cookie', 'req.body.password', '*.password', '*.password_hash'],
     },
-    trustProxy: true,
+    trustProxy: config.trustedProxies.length > 0 ? config.trustedProxies : false,
   })
 
   await app.register(cors, {
@@ -53,6 +54,19 @@ export async function buildApp() {
         trace_id: req.id,
       })
     }
+    if (err.code === '55P03' || err.code === '40P01') {
+      return reply.code(409).send({
+        error: { code: 'CONCURRENT_UPDATE', message: 'Dữ liệu đang được cập nhật. Vui lòng thử lại.' },
+        trace_id: req.id,
+      })
+    }
+    const constraint = (err as FastifyError & { constraint?: string }).constraint
+    if (err.code === '23505' && ['refund_reference_unique', 'late_bank_transfers_refund_reference_key'].includes(constraint ?? '')) {
+      return reply.code(409).send({
+        error: { code: 'REFUND_REFERENCE_EXISTS', message: 'Tham chiếu hoàn tiền đã được ghi nhận.' },
+        trace_id: req.id,
+      })
+    }
     if (err.validation) {
       return reply.code(422).send({
         error: { code: 'INVALID_DATA', message: 'Dữ liệu không hợp lệ.' },
@@ -79,6 +93,7 @@ export async function buildApp() {
       await scope.register(customerRoutes)
       await scope.register(adminRoutes)
       await scope.register(adminOpsRoutes)
+      await scope.register(warehouseRoutes)
       await scope.register(uploadRoutes)
     },
     { prefix: '/api/v1' },

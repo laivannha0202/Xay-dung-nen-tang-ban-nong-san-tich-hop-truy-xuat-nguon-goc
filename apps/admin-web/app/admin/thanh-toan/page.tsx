@@ -16,6 +16,7 @@ interface Refund {
   note: string
   created_at: string
   completed_at: string | null
+  reference: string | null
 }
 
 const REFUND_STATUS: Record<string, string> = {
@@ -88,7 +89,10 @@ export default async function AdminPayments() {
                   </td>
                   <td className="text-xs text-ink-500">{r.customer_email}</td>
                   <td className="text-right tabular-nums">{vnd(r.amount_vnd)}</td>
-                  <td className="max-w-56 truncate text-xs text-ink-600">{r.reason}</td>
+                  <td className="max-w-56 break-words text-xs text-ink-600">
+                    {r.reason}
+                    {r.reference && <div>Mã giao dịch {r.reference}</div>}
+                  </td>
                   <td>
                     <StatusPill value={r.status} label={REFUND_STATUS[r.status] ?? r.status} />
                   </td>
@@ -101,7 +105,8 @@ export default async function AdminPayments() {
                       </div>
                     )}
                     {r.status === 'APPROVED' && (
-                      <Act path={`/admin/refunds/${r.id}/complete`} label="Đã chuyển tiền" className="btn-secondary btn-sm" />
+                      <Act path={`/admin/refunds/${r.id}/complete`} label="Đã chuyển tiền" className="btn-secondary btn-sm"
+                        promptLabel="Tham chiếu giao dịch hoàn tiền" promptField="reference" promptMinLength={3} />
                     )}
                   </td>
                   <td>

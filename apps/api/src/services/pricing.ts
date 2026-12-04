@@ -130,6 +130,11 @@ export async function buildQuote(
   lock = true,
 ): Promise<Quote> {
   const strategy = await allocationStrategy(c)
+  if (lock) {
+    // Lock batches before inventory. Re-read eligibility in planProduct after any wait.
+    await txq(c, `SELECT id FROM batches WHERE product_id=ANY($1::uuid[]) ORDER BY id FOR SHARE`,
+      [items.map((item) => item.product_id)])
+  }
   const lines: PlannedLine[] = []
   const shortages: { product_name: string; requested: number; available: number }[] = []
 
@@ -315,22 +320,31 @@ export async function allocateAndReserve(
   }
 }
 
-export async function releaseAllocations(c: Tx, orderId: string, newStatus: 'RELEASED' | 'NEEDS_REALLOCATION' | 'CANCELLED') {
+export async function releaseReservation(c: Tx, warehouseId: string, batchId: string, quantity: number) {
+  const rows = await txq(c,
+    `UPDATE inventory SET reserved_qty=reserved_qty-$3, updated_at=now()
+      WHERE warehouse_id=$1 AND batch_id=$2 AND reserved_qty >= $3 RETURNING batch_id`,
+    [warehouseId, batchId, quantity])
+  if (rows.length === 0) {
+    throw errors.conflict('INVENTORY_MISMATCH', 'Tồn giữ chỗ không khớp với phân bổ. Cần đối soát kho.')
+  }
+}
+
+export async function releaseAllocations(
+  c: Tx, orderId: string, newStatus: 'RELEASED' | 'NEEDS_REALLOCATION' | 'CANCELLED', batchId: string | null = null,
+) {
   const allocs = await txq<{ id: string; warehouse_id: string; batch_id: string; reserved_qty: number }>(
     c,
     `SELECT a.id, a.warehouse_id, a.batch_id, a.reserved_qty
        FROM order_line_allocations a JOIN order_lines l ON l.id = a.order_line_id
       WHERE l.order_id = $1 AND a.status = 'ACTIVE' AND a.shipped_qty = 0 AND a.reserved_qty > 0
+        AND ($2::uuid IS NULL OR a.batch_id=$2)
+      ORDER BY a.batch_id, a.warehouse_id, a.id
       FOR UPDATE OF a`,
-    [orderId],
+    [orderId, batchId],
   )
   for (const a of allocs) {
-    await txq(
-      c,
-      `UPDATE inventory SET reserved_qty = GREATEST(0, reserved_qty - $3), updated_at = now()
-        WHERE warehouse_id = $1 AND batch_id = $2`,
-      [a.warehouse_id, a.batch_id, a.reserved_qty],
-    )
+    await releaseReservation(c, a.warehouse_id, a.batch_id, a.reserved_qty)
     await txq(c, `UPDATE order_line_allocations SET status = $2 WHERE id = $1`, [a.id, newStatus])
   }
   return allocs.length

@@ -50,6 +50,10 @@ interface TraceRow {
   storage_condition: string
   published_at: string | null
   is_demo: boolean
+  is_expired: boolean
+  near_expiry: boolean
+  expired_from: string
+  near_expiry_from: string
   product_name: string
   sku: string
   product_slug: string
@@ -73,12 +77,45 @@ interface TraceRow {
   supplier_name: string
   business_type: string
   qr_id: string | null
-  qr_status: string | null
+  qr_status: TracePayload['qr_status']
   recall_id: string | null
   recall_reason: string | null
   recall_severity: string | null
   recall_started_at: string | null
   recall_status: string | null
+}
+
+function traceAlert(row: TraceRow): TracePayload['alert'] {
+  if (row.safety_status === 'RECALLED') {
+    return {
+      level: 'RECALL', title: 'Lô hàng đã bị thu hồi',
+      message: 'Ngừng sử dụng và liên hệ AgriMarket để được hướng dẫn xử lý.',
+      reason: row.recall_reason ?? undefined, effective_at: row.recall_started_at,
+    }
+  }
+  if (row.safety_status === 'HOLD') {
+    return {
+      level: 'HOLD', title: 'Lô hàng đang tạm giữ',
+      message: row.quality_status === 'FAIL' ? 'Kết quả kiểm nghiệm không đạt. Lô không được bán.' : 'Lô đang được đánh giá và không được bán.',
+      effective_at: null,
+    }
+  }
+  if (row.quality_status === 'FAIL') {
+    return { level: 'FAILED', title: 'Kiểm nghiệm không đạt', message: 'Lô không được bán.', effective_at: null }
+  }
+  if (row.is_expired) {
+    return { level: 'EXPIRED', title: 'Lô hàng đã hết hạn', message: 'Không sử dụng sản phẩm quá hạn.', effective_at: row.expired_from }
+  }
+  if (row.quality_status !== 'PASS') {
+    return { level: 'UNAVAILABLE', title: 'Lô chưa đủ điều kiện bán', message: 'Hồ sơ kiểm nghiệm chưa được xác nhận đạt.', effective_at: null }
+  }
+  if (row.near_expiry) {
+    return { level: 'NEAR_EXPIRY', title: 'Lô hàng cận hạn', message: 'Kiểm tra hạn sử dụng trên bao bì.', effective_at: row.near_expiry_from }
+  }
+  if (row.is_demo) {
+    return { level: 'DEMO', title: 'Hồ sơ minh họa', message: 'Thông tin phục vụ trình diễn.', effective_at: null }
+  }
+  return null
 }
 
 export async function publicRoutes(app: FastifyInstance) {
@@ -293,7 +330,10 @@ export async function publicRoutes(app: FastifyInstance) {
   // ---------------- public trace (no auth) ----------------
   const buildTrace = async (token: string, source: string, countScan = true): Promise<TracePayload> => {
     const row = await one<TraceRow>(
-      `SELECT b.id, b.code, b.harvest_date, b.pack_date, b.expiry_date, b.harvested_qty,
+      `SELECT b.id, b.code, b.harvest_date::text, b.pack_date::text, b.expiry_date::text, b.harvested_qty,
+              b.expiry_date < ${TODAY} AS is_expired,
+              b.expiry_date <= ${TODAY} + 7 AS near_expiry,
+              (b.expiry_date + 1)::text AS expired_from, (b.expiry_date - 7)::text AS near_expiry_from,
               b.quality_status, b.publication_status, b.safety_status, b.storage_condition,
               b.published_at, b.is_demo,
               p.name AS product_name, p.sku, p.slug AS product_slug, p.unit, p.base_price_vnd,
@@ -311,13 +351,13 @@ export async function publicRoutes(app: FastifyInstance) {
          JOIN crop_seasons s ON s.id = b.season_id
          JOIN farms f ON f.id = s.farm_id
          JOIN suppliers sup ON sup.id = f.supplier_id
-         LEFT JOIN recalls r ON r.batch_id = b.id AND r.status = 'OPEN'
-        WHERE qr.token = $1 AND qr.status = 'ACTIVE'`,
+         LEFT JOIN LATERAL (SELECT * FROM recalls WHERE batch_id=b.id ORDER BY started_at DESC LIMIT 1) r ON true
+        WHERE qr.token = $1`,
       [token],
     )
     if (!row) throw errors.notFound('thông tin tem')
     // Draft/unpublished batches must not leak trace data (TC06, CUS-09-03).
-    if (row.publication_status !== 'PUBLISHED') {
+    if (row.publication_status !== 'PUBLISHED' && !(row.published_at && row.safety_status === 'RECALLED')) {
       throw errors.notFound('thông tin tem')
     }
     if (countScan && row.qr_id) {
@@ -326,8 +366,9 @@ export async function publicRoutes(app: FastifyInstance) {
     const logs = await q<TracePayload['timeline'][number]>(
       `SELECT activity, activity_at, performer, materials, pesticide_name, isolation_days, note
          FROM cultivation_logs WHERE season_id = (SELECT season_id FROM batches WHERE id = $1)
+          AND activity_at::date <= $2::date
         ORDER BY activity_at`,
-      [row.id],
+      [row.id, row.harvest_date],
     )
     const tests = await q<TracePayload['lab_tests'][number] & { id: string }>(
       `SELECT id, laboratory, sampled_at, resulted_at, overall_result, attachment_url, notes, is_effective, is_demo
@@ -347,14 +388,7 @@ export async function publicRoutes(app: FastifyInstance) {
            AND is_public AND (valid_until IS NULL OR valid_until >= ${TODAY})`,
       [row.id],
     )
-    const expired = new Date(`${row.expiry_date}`) < new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Ho_Chi_Minh' }))
-    const alert = row.safety_status === 'RECALLED'
-      ? { level: 'RECALL', title: 'LÔ HÀNG ĐANG BỊ THU HỒI', message: row.recall_reason ?? 'Lô hàng đã bị thu hồi.' }
-      : row.safety_status === 'HOLD'
-        ? { level: 'HOLD', title: 'LÔ HÀNG ĐANG TẠM GIỮ', message: 'Lô hàng đang được kiểm tra chất lượng, không được bán.' }
-        : expired
-          ? { level: 'EXPIRED', title: 'LÔ HÀNG ĐÃ HẾT HẠN', message: 'Lô hàng đã quá hạn sử dụng, không được bán.' }
-          : null
+    const alert = traceAlert(row)
 
     // No PII: supplier contact/phone/email and farm manager contacts are excluded.
     return {
@@ -363,7 +397,7 @@ export async function publicRoutes(app: FastifyInstance) {
         expiry_date: row.expiry_date, harvested_qty: row.harvested_qty,
         quality_status: row.quality_status, publication_status: row.publication_status,
         safety_status: row.safety_status, storage_condition: row.storage_condition,
-        is_expired: expired, is_demo: row.is_demo,
+        is_expired: row.is_expired, is_demo: row.is_demo,
       },
       product: {
         name: row.product_name, sku: row.sku, slug: row.product_slug, unit: row.unit,
@@ -383,6 +417,7 @@ export async function publicRoutes(app: FastifyInstance) {
       lab_tests: tests.map((t) => ({ ...t, metrics: t.id === tests[0]!.id ? metrics : [] })),
       certificates,
       alert,
+      qr_status: row.qr_status,
       recall: row.recall_id ? { reason: row.recall_reason, severity: row.recall_severity, started_at: row.recall_started_at } : null,
     }
   }

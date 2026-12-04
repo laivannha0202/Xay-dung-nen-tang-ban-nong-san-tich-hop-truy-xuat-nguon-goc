@@ -101,6 +101,7 @@ export function Field({
   secureTextEntry,
   keyboardType,
   placeholder,
+  maxLength,
   editable = true,
   autoComplete,
   error,
@@ -111,6 +112,7 @@ export function Field({
   secureTextEntry?: boolean
   keyboardType?: 'default' | 'email-address' | 'numeric' | 'number-pad' | 'phone-pad'
   placeholder?: string
+  maxLength?: number
   /** `false` renders a read-only value (e-mail, locked field) without dropping the layout. */
   editable?: boolean
   /** Lets the OS keychain fill the field; otherwise derived from `keyboardType`/`secureTextEntry`. */
@@ -137,6 +139,7 @@ export function Field({
           secureTextEntry={secureTextEntry && hidden}
           keyboardType={keyboardType ?? 'default'}
           placeholder={placeholder}
+          maxLength={maxLength}
           placeholderTextColor={theme.muted}
           editable={editable}
           accessibilityLabel={label}

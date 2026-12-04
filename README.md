@@ -41,7 +41,7 @@ pnpm admin          # http://localhost:3001  quản trị
 pnpm mobile         # Expo: quét QR bằng Expo Go, hoặc bấm w để chạy bản web
 ```
 
-Sao chép `.env.example` → `.env.local` trong `apps/api`, `apps/customer-web` và `apps/admin-web` trước khi chạy.
+API đọc `apps/api/.env` khi chạy cục bộ. Hai website đọc `.env.local` trong thư mục ứng dụng tương ứng. Dùng file `.env.example` của từng ứng dụng làm mẫu và giữ cấu hình thật ngoài Git.
 
 > Dùng `http://localhost:3000` và `http://localhost:3001`, **không** dùng `127.0.0.1`: `CORS_ORIGINS` chỉ chứa `localhost`, nên mọi thao tác ghi từ origin `127.0.0.1` sẽ hỏng preflight.
 
@@ -58,7 +58,7 @@ Mã QR demo (nhập vào `/tim-kiem` hoặc tab **Quét QR**): `demo-ca-chua-lo-
 ## Kiểm thử
 
 ```bash
-pnpm test          # 62 test tích hợp (12 tệp), chạy trên agrimarket_test
+pnpm test          # chạy bộ Vitest trên PostgreSQL agrimarket_test
 pnpm typecheck     # tsc --noEmit cho cả sáu gói
 pnpm build         # next build + tsc
 pnpm verify:local  # toàn bộ kiểm tra local, PASS/FAIL từng bước, exit 1 nếu lỗi
@@ -66,10 +66,12 @@ pnpm e2e:local     # Playwright trên API + shop + admin đang chạy
 pnpm acceptance    # 38 bước chuỗi thật: NCC → mùa vụ → lô → kiểm nghiệm → QR → đơn → thu hồi
 ```
 
-Nghiệm thu 122 yêu cầu P1: **120 PASS / 2 PARTIAL** (2 mục chờ thiết bị native). Chi tiết:
+Đợt nghiệm thu trước đây ghi nhận **120 PASS / 2 PARTIAL** trong 122 yêu cầu P1. Chi tiết:
 `docs/AGRIMARKET_MOI_MA_TRAN_NGHIEM_THU_122_P1.md` và `docs/final-acceptance/`.
 
 Hướng dẫn đầy đủ (cài đặt, database, migrations, Expo Go, xử lý lỗi, kiểm tra trước khi push): `docs/LOCAL_TESTING_GUIDE.md`.
+
+Đợt kiểm toán ngày 04/12/2026 có [báo cáo bàn giao](docs/production-readiness/23_FINAL_HANDOVER_REPORT.md), [kết quả kiểm thử](docs/production-readiness/16_TEST_RESULTS.md), [hướng dẫn triển khai](docs/production-readiness/18_DEPLOYMENT_GUIDE.md) và [các mục còn mở](docs/production-readiness/21_REMAINING_ISSUES.md).
 
 ## Tài liệu
 

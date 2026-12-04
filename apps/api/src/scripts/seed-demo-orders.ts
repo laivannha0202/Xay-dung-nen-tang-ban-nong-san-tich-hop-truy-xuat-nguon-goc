@@ -10,6 +10,7 @@
  *   pnpm --filter @agrimarket/api exec tsx src/scripts/seed-demo-orders.ts
  */
 import { one, pool, q, tx, txq } from '../db.js'
+import { config } from '../config.js'
 
 const day = 86_400_000
 const ago = (d: number) => new Date(Date.now() - d * day)
@@ -62,6 +63,7 @@ const SPECS: Spec[] = [
 ]
 
 async function main() {
+  if (config.isProd) throw new Error('Demo seed is disabled in production')
   const admin = await one<{ id: string }>(`SELECT id FROM users WHERE role='ADMIN' ORDER BY created_at LIMIT 1`)
   if (!admin) throw new Error('No ADMIN user: run the normal seed first.')
   const warehouse = await one<{ id: string }>(`SELECT id FROM warehouses ORDER BY code LIMIT 1`)

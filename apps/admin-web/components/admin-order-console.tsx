@@ -6,13 +6,15 @@ import { api, ApiFailure } from '@/lib/api'
 interface Allocation {
   id: string
   batch_code: string
+  batch_id: string
+  product_id: string
   reserved_qty: string
   shipped_qty: string
   status: string
   product_name?: string
 }
 
-interface BatchOption { id: string; code: string; product_name: string }
+interface BatchOption { id: string; code: string; product_id: string; available_qty: number }
 
 function useAction() {
   const [busy, setBusy] = useState(false)
@@ -88,7 +90,8 @@ export function ShipForm({ orderId, carriers = [] }: { orderId: string; carriers
 }
 
 export function ReallocateForm({ orderId, allocations, batches }: { orderId: string; allocations: Allocation[]; batches: BatchOption[] }) {
-  const active = allocations.filter((x) => x.status === 'ACTIVE' && Number(x.shipped_qty) === 0)
+  const active = allocations.filter((x) => ['ACTIVE', 'NEEDS_REALLOCATION'].includes(x.status)
+    && Number(x.shipped_qty) === 0 && Number(x.reserved_qty) > 0)
   const [allocationId, setAllocationId] = useState(active[0]?.id ?? '')
   const [batchId, setBatchId] = useState('')
   const [quantity, setQuantity] = useState('')
@@ -96,6 +99,10 @@ export function ReallocateForm({ orderId, allocations, batches }: { orderId: str
   const a = useAction()
 
   if (active.length === 0) return null
+  const selected = active.find((x) => x.id === allocationId)
+  const candidates = batches.filter((b) => b.product_id === selected?.product_id && b.id !== selected.batch_id
+    && b.available_qty >= Number(quantity))
+  const matched = candidates.some((b) => b.id === batchId)
 
   return (
     <form
@@ -113,32 +120,37 @@ export function ReallocateForm({ orderId, allocations, batches }: { orderId: str
       <h3 className="sm:col-span-2 font-medium">Đổi lô cho đơn</h3>
       <div>
         <label className="label" htmlFor="alloc">Phân bổ cần thay</label>
-        <select id="alloc" className="input" value={allocationId} onChange={(e) => setAllocationId(e.target.value)}>
+        <select id="alloc" className="input" value={allocationId} onChange={(e) => {
+          setAllocationId(e.target.value)
+          setBatchId('')
+          setQuantity('')
+        }}>
           {active.map((x) => (
             <option key={x.id} value={x.id}>
-              Lô {x.batch_code} · giữ {Number(x.reserved_qty)}
+              {x.product_name} · Lô {x.batch_code} · {x.status === 'ACTIVE' ? 'đang giữ' : 'cần thay'} {Number(x.reserved_qty)}
             </option>
           ))}
         </select>
       </div>
       <div>
         <label className="label" htmlFor="newbatch">Lô thay thế</label>
-        <select id="newbatch" className="input" required value={batchId} onChange={(e) => setBatchId(e.target.value)}>
+        <select id="newbatch" className="input" required value={matched ? batchId : ''} onChange={(e) => setBatchId(e.target.value)}>
           <option value="">Chọn lô bán được</option>
-          {batches.map((b) => (
-            <option key={b.id} value={b.id}>{b.code} — {b.product_name}</option>
+          {candidates.map((b) => (
+            <option key={b.id} value={b.id}>{b.code} · khả dụng {b.available_qty}</option>
           ))}
         </select>
+        {candidates.length === 0 && <p className="hint">Chưa có lô thay thế đủ điều kiện cho số lượng này.</p>}
       </div>
       <div>
         <label className="label" htmlFor="qty">Số lượng</label>
-        <input id="qty" type="number" step="0.001" className="input" required value={quantity} onChange={(e) => setQuantity(e.target.value)} />
+        <input id="qty" type="number" step="0.001" min={0.001} max={selected?.reserved_qty} className="input" required value={quantity} onChange={(e) => setQuantity(e.target.value)} />
       </div>
       <div>
         <label className="label" htmlFor="why">Lý do (bắt buộc)</label>
         <input id="why" className="input" required minLength={3} value={reason} onChange={(e) => setReason(e.target.value)} />
       </div>
-      <button className="btn-secondary sm:col-span-2" disabled={a.busy}>{a.busy ? 'Đang đổi…' : 'Xác nhận đổi lô'}</button>
+      <button className="btn-secondary sm:col-span-2" disabled={a.busy || !matched}>{a.busy ? 'Đang đổi…' : 'Xác nhận đổi lô'}</button>
       {a.error && <p className="sm:col-span-2 text-sm text-rose-700">{a.error}</p>}
     </form>
   )

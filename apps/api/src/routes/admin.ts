@@ -640,7 +640,7 @@ export async function adminRoutes(app: FastifyInstance) {
          JOIN crop_seasons cs ON cs.id=b.season_id JOIN farms f ON f.id=cs.farm_id
          LEFT JOIN LATERAL (SELECT SUM(on_hand_qty) AS on_hand, SUM(reserved_qty) AS reserved
                               FROM inventory WHERE batch_id=b.id) i ON true
-         LEFT JOIN qr_codes qr ON qr.batch_id=b.id
+         LEFT JOIN qr_codes qr ON qr.batch_id=b.id AND qr.status='ACTIVE'
          ${whereSql} ORDER BY b.created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params,
     )
@@ -746,7 +746,7 @@ export async function adminRoutes(app: FastifyInstance) {
          FROM batches b JOIN products p ON p.id=b.product_id
          JOIN crop_seasons cs ON cs.id=b.season_id JOIN farms f ON f.id=cs.farm_id
          JOIN suppliers s ON s.id=f.supplier_id
-         LEFT JOIN qr_codes qr ON qr.batch_id=b.id
+         LEFT JOIN qr_codes qr ON qr.batch_id=b.id AND qr.status='ACTIVE'
          LEFT JOIN LATERAL (SELECT SUM(on_hand_qty) AS on_hand, SUM(reserved_qty) AS reserved
                               FROM inventory WHERE batch_id=b.id) i ON true
         WHERE b.id=$1`,
@@ -829,7 +829,8 @@ export async function adminRoutes(app: FastifyInstance) {
       }
       // A FAIL result immediately blocks selling: quality=FAIL and safety=HOLD (ADM-05-04).
       if (overall === 'FAIL') {
-        await txq(c, `UPDATE batches SET quality_status='FAIL', safety_status='HOLD' WHERE id=$1`, [id])
+        await txq(c, `UPDATE batches SET quality_status='FAIL',
+          safety_status=CASE WHEN safety_status='RECALLED' THEN safety_status ELSE 'HOLD' END WHERE id=$1`, [id])
         await batchEvent(c, id, 'LAB_FAIL', 'Kiểm nghiệm không đạt', `Phiếu ${body.laboratory}: có chỉ tiêu không đạt`, s.sub)
       } else {
         await batchEvent(c, id, 'LAB_PASS', 'Kiểm nghiệm đạt', `Phiếu ${body.laboratory}: tất cả chỉ tiêu đạt`, s.sub)
@@ -847,11 +848,19 @@ export async function adminRoutes(app: FastifyInstance) {
     await tx(async (c) => {
       const test = await txq<{ batch_id: string; overall_result: string }>(
         c,
-        `SELECT batch_id, overall_result FROM lab_tests WHERE id=$1 FOR UPDATE`,
+        `SELECT t.batch_id, t.overall_result FROM lab_tests t JOIN batches b ON b.id=t.batch_id
+          WHERE t.id=$1 FOR UPDATE OF b`,
         [id],
       )
       if (test.length === 0) throw errors.notFound('phiếu kiểm nghiệm')
       const t = test[0]!
+      if (t.overall_result === 'PASS') {
+        const newerFailure = await txq(c, `SELECT 1 FROM lab_tests older JOIN lab_tests newer
+          ON newer.batch_id=older.batch_id AND newer.overall_result='FAIL'
+          WHERE older.id=$1 AND (newer.resulted_at, newer.created_at) > (older.resulted_at, older.created_at)
+          LIMIT 1`, [id])
+        if (newerFailure.length > 0) throw errors.conflict('STALE_LAB_TEST', 'Lô có phiếu không đạt mới hơn phiếu này.')
+      }
       await txq(c, `UPDATE lab_tests SET is_effective=false WHERE batch_id=$1 AND is_effective`, [t.batch_id])
       await txq(c, `UPDATE lab_tests SET is_effective=true, confirmed_by=$2, confirmed_at=now() WHERE id=$1`, [id, s.sub])
       if (t.overall_result === 'PASS') {
@@ -865,7 +874,8 @@ export async function adminRoutes(app: FastifyInstance) {
         )
         await batchEvent(c, t.batch_id, 'LAB_CONFIRMED', 'Xác nhận kiểm nghiệm đạt', body.reason, s.sub)
       } else {
-        await txq(c, `UPDATE batches SET quality_status='FAIL', safety_status='HOLD' WHERE id=$1`, [t.batch_id])
+        await txq(c, `UPDATE batches SET quality_status='FAIL',
+          safety_status=CASE WHEN safety_status='RECALLED' THEN safety_status ELSE 'HOLD' END WHERE id=$1`, [t.batch_id])
       }
       await audit(c, s.sub, 'labtest.confirmed', 'batch', t.batch_id, body.reason, null, { lab_test_id: id })
     })
@@ -905,30 +915,32 @@ export async function adminRoutes(app: FastifyInstance) {
       )
       await txq(
         c,
-        `INSERT INTO qr_codes (batch_id, token) VALUES ($1,$2) ON CONFLICT (batch_id) DO NOTHING`,
-        [id, randomBytes(24).toString('base64url')],
+        `INSERT INTO qr_codes (batch_id, token, created_by) VALUES ($1,$2,$3)
+          ON CONFLICT (batch_id) WHERE status='ACTIVE' DO NOTHING`,
+        [id, randomBytes(24).toString('base64url'), s.sub],
       )
       await batchEvent(c, id, 'PUBLISHED', 'Công khai hồ sơ lô', body.reason || 'Đủ điều kiện công khai', s.sub)
       await audit(c, s.sub, 'batch.published', 'batch', id, body.reason, { status: b.publication_status }, { status: 'PUBLISHED' })
     })
-    const qr = await one<{ token: string }>(`SELECT token FROM qr_codes WHERE batch_id=$1`, [id])
+    const qr = await one<{ token: string }>(`SELECT token FROM qr_codes WHERE batch_id=$1 AND status='ACTIVE'`, [id])
     if (!qr) throw errors.notFound('mã QR')
     return { ok: true, trace_url: `${config.publicWebUrl}/t/${qr.token}`, token: qr.token }
   })
 
   /** Printable sticker: QR + tên sản phẩm, mã lô, ngày thu hoạch, hạn dùng (ADM-06-02). */
   app.get('/admin/batches/:id/label.pdf', async (req, reply) => {
-    await requireAdmin(req)
+    const s = await requireAdmin(req)
     const { id } = parse(z.object({ id: z.string().uuid() }), req.params)
-    const row = await one<{ token: string; code: string; product_name: string; harvest_date: string; expiry_date: string }>(
-      `SELECT q.token, b.code, p.name AS product_name, to_char(b.harvest_date,'DD/MM/YYYY') AS harvest_date,
+    const row = await one<{ id: string; token: string; code: string; product_name: string; harvest_date: string; expiry_date: string }>(
+      `SELECT q.id, q.token, b.code, p.name AS product_name, to_char(b.harvest_date,'DD/MM/YYYY') AS harvest_date,
               to_char(b.expiry_date,'DD/MM/YYYY') AS expiry_date
          FROM qr_codes q JOIN batches b ON b.id=q.batch_id JOIN products p ON p.id=b.product_id
-        WHERE q.batch_id=$1`,
+        WHERE q.batch_id=$1 AND q.status='ACTIVE'`,
       [id],
     )
     if (!row) throw errors.notFound('mã QR')
     const pdf = await renderLabelPdf(`${config.publicWebUrl}/t/${row.token}`, row)
+    await audit(null, s.sub, 'qr.label_generated', 'batch', id, '', null, { qr_id: row.id })
     return reply
       .type('application/pdf')
       .header('content-disposition', `inline; filename="tem-${row.code}.pdf"`)

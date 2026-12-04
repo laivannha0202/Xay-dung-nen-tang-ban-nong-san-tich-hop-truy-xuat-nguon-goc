@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import { batchIdByCode, bootstrap, json, productIdBySlug, setStock, type Ctx } from './helpers.js'
 import { q } from '../src/db.js'
+import { seedDatabase } from '../src/scripts/seed.js'
 
 let ctx: Ctx
 beforeAll(async () => {
@@ -189,7 +190,9 @@ describe('revenue & refunds (§9 #19)', () => {
     expect(afterPending.summary.refunded).toBe(baseline.summary.refunded)
 
     await ctx.app.inject({ method: 'POST', url: `/api/v1/admin/refunds/${refundId}/approve`, headers: admin, payload: {} })
-    await ctx.app.inject({ method: 'POST', url: `/api/v1/admin/refunds/${refundId}/complete`, headers: admin, payload: {} })
+    const completed = await ctx.app.inject({ method: 'POST', url: `/api/v1/admin/refunds/${refundId}/complete`,
+      headers: admin, payload: { reference: 'QA-TRANSFER-REFUND' } })
+    expect(completed.statusCode).toBe(200)
     const afterDone = await json(await ctx.app.inject({ url: '/api/v1/admin/reports/revenue', headers: admin }))
     expect(afterDone.summary.refunded).toBe(baseline.summary.refunded + 50000)
     expect(afterDone.summary.net).toBe(afterDone.summary.gross - afterDone.summary.refunded)
@@ -198,16 +201,16 @@ describe('revenue & refunds (§9 #19)', () => {
 
 describe('P2 (§9 #20)', () => {
   it('FEFO picks the earliest-expiring batch; batch discount only hits its own quantity', async () => {
+    // FEFO starts with independent fixtures. Prior tests deliberately recalled a lot.
+    await seedDatabase()
     const admin = await ctx.admin()
     const p = await productIdBySlug('ca-chua-bien')
     const a = await batchIdByCode('LO-2026-0001')
     const b = await batchIdByCode('LO-2026-0002')
     await setStock(a, 4)
     await setStock(b, 10)
-    // Earlier scenarios expired and recalled batch A; restore it as a valid near-expiry batch.
     await q(
-      `UPDATE batches SET expiry_date = current_date + 3, safety_status='NORMAL',
-              quality_status='PASS', publication_status='PUBLISHED' WHERE id=$1`,
+      `UPDATE batches SET expiry_date = current_date + 3 WHERE id=$1`,
       [a],
     )
     await q(`UPDATE batches SET expiry_date = current_date + 20 WHERE id=$1`, [b])

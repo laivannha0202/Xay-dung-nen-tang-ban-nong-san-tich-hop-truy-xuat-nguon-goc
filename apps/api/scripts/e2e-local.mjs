@@ -48,7 +48,8 @@ const step = (name, ok, note = '') => {
 
 const executablePath = findChromium()
 const browser = await chromium.launch(executablePath ? { executablePath } : {})
-const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
+const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
+const page = await context.newPage()
 const errors = []
 page.on('pageerror', (e) => errors.push(e.message))
 // React key/hydration complaints only reach the console, never pageerror.
@@ -64,13 +65,32 @@ try {
   const home = await page.goto(SHOP, { waitUntil: 'domcontentloaded' })
   step('shop home', home?.status() === 200, `${home?.status()} ${await page.title()}`)
 
-  // 2. Login ---------------------------------------------------------------------
-  await page.goto(`${SHOP}/dang-nhap`, { waitUntil: 'networkidle' })
+  // 2. Log in from a public QR, keeping the original token in the return URL.
+  const qrPath = '/t/demo-ca-chua-lo-0001'
+  await page.goto(`${SHOP}${qrPath}`, { waitUntil: 'networkidle' })
+  await page.getByRole('link', { name: 'Đăng nhập', exact: true }).last().click()
   await page.fill('#email', CUSTOMER.email)
   await page.fill('#password', CUSTOMER.password)
   await page.locator('form').getByRole('button', { name: 'Đăng nhập' }).click()
   await page.waitForURL((u) => !u.pathname.startsWith('/dang-nhap'), { timeout: 20_000 })
-  step('login customer', true, new URL(page.url()).pathname)
+  step('login returns to the original QR', new URL(page.url()).pathname === qrPath, new URL(page.url()).pathname)
+  await page.locator('#cp-desc').fill('Thử gửi một khiếu nại gắn với đúng lô qua tem QR.')
+  await page.locator('#cp-photo').setInputFiles({
+    name: 'qa.png', mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X3ioAAAAASUVORK5CYII=', 'base64'),
+  })
+  await page.getByRole('button', { name: 'Gửi khiếu nại' }).click()
+  const backToTrace = page.getByRole('link', { name: 'Về trang truy xuất' })
+  await backToTrace.waitFor()
+  step('QR complaint with image returns to original token', (await backToTrace.getAttribute('href')) === qrPath)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await backToTrace.click()
+  const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)
+  step('QR trace at 390px fits the viewport', fits)
+  if (process.env.AGRI_E2E_EVIDENCE) {
+    await page.screenshot({ path: join(process.env.AGRI_E2E_EVIDENCE, 'readiness-web-trace-390.png') })
+  }
+  await page.setViewportSize({ width: 1280, height: 900 })
 
   // 3. Add an in-stock product to the cart ---------------------------------------
   const product = await (await fetch('http://127.0.0.1:4000/api/v1/products?limit=50')).json()
@@ -110,10 +130,6 @@ try {
   const orderBody = await page.textContent('body')
   step('order confirmation rendered', /AGM-\d{4}-\d{4,}/.test(orderBody ?? ''), orderBody?.match(/AGM-\d{4}-\d{4,}/)?.[0])
 
-  // 6. Checkout is CUSTOMER-only: the admin session cookie must not open it ---------
-  const guard = await page.request.get(`${SHOP}/thanh-toan`, { maxRedirects: 0 })
-  step('checkout guarded', [200, 307, 308].includes(guard.status()), `${guard.status()} as customer`)
-
   // 7. Admin login ---------------------------------------------------------------
   await page.context().clearCookies()
   await page.goto(`${ADMIN}/dang-nhap`, { waitUntil: 'networkidle' })
@@ -122,14 +138,31 @@ try {
   await page.locator('form').getByRole('button', { name: 'Đăng nhập' }).click()
   await page.waitForURL((u) => !u.pathname.startsWith('/dang-nhap'), { timeout: 20_000 })
   step('login admin', true, new URL(page.url()).pathname)
+  const guardPage = await page.context().newPage()
+  try {
+    await guardPage.goto(`${SHOP}/thanh-toan`, { waitUntil: 'domcontentloaded' })
+    const redirected = await guardPage.waitForURL((url) => url.pathname === '/dang-nhap', { timeout: 15_000 })
+      .then(() => true).catch(() => false)
+    step('checkout redirects admin to customer login', redirected, new URL(guardPage.url()).pathname)
+  } finally {
+    await guardPage.close()
+  }
 
   // 8. Service-area console lists 104 wards --------------------------------------
-  await page.goto(`${ADMIN}/admin/cai-dat`, { waitUntil: 'domcontentloaded' })
+  await page.goto(`${ADMIN}/admin/cai-dat`, { waitUntil: 'networkidle' })
   const wardRows = page
     .locator('section', { hasText: 'Vùng giao hàng Hưng Yên' })
     .locator('tbody tr')
   const listed = await wardRows.nth(103).waitFor({ timeout: 20_000 }).then(() => true).catch(() => false)
   step('admin service area console', listed, `${await wardRows.count()} ward rows`)
+  await page.goto(`${ADMIN}/admin/kho`, { waitUntil: 'networkidle' })
+  step('admin warehouse actions and reconciliation are visible',
+    await page.getByRole('button', { name: /Điều chuyển kho/ }).isVisible()
+    && await page.getByRole('button', { name: /Ghi nhận kiểm kê/ }).isVisible()
+    && await page.getByRole('heading', { name: 'Đối soát tồn kho' }).isVisible())
+  if (process.env.AGRI_E2E_EVIDENCE) {
+    await page.screenshot({ path: join(process.env.AGRI_E2E_EVIDENCE, 'readiness-admin-warehouse.png'), fullPage: true })
+  }
 
   // 9. Dashboard 14-day chart: a non-zero day must paint a visible bar ----------
   await page.goto(`${ADMIN}/admin`, { waitUntil: 'networkidle' })
