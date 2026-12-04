@@ -42,9 +42,9 @@ Các nhóm chưa đạt điều kiện sản xuất gồm SKU/quy đổi/giá v�
 
 ## 5. GitHub và cách chạy
 
-[Repository AgriMarket](https://github.com/laivannha0202/Xay-dung-nen-tang-ban-nong-san-tich-hop-truy-xuat-nguon-goc) · [Hướng dẫn chạy bản mới](18_DEPLOYMENT_GUIDE.md)
+[Repository AgriMarket](https://github.com/laivannha0202/Xay-dung-nen-tang-ban-nong-san-tich-hop-truy-xuat-nguon-goc) · [Nhánh checkpoint](https://github.com/laivannha0202/Xay-dung-nen-tang-ban-nong-san-tich-hop-truy-xuat-nguon-goc/tree/fix/agrimarket-production-readiness) · [PR nháp #5](https://github.com/laivannha0202/Xay-dung-nen-tang-ban-nong-san-tich-hop-truy-xuat-nguon-goc/pull/5) · [Hướng dẫn chạy bản mới](18_DEPLOYMENT_GUIDE.md)
 
-Từ nhánh checkpoint, cài lockfile, áp migration trên database phù hợp, chạy `pnpm typecheck`, `pnpm test`, `pnpm verify:local` và khởi chạy các ứng dụng để nghiệm thu. Trạng thái remote và PR được xác minh trong thông báo bàn giao.
+Từ nhánh checkpoint, cài lockfile, áp migration trên database phù hợp, chạy `pnpm typecheck`, `pnpm test`, `pnpm verify:local` và khởi chạy các ứng dụng để nghiệm thu. PR đang mở dưới dạng bản nháp để review. Trạng thái merge là chưa hợp nhất.
 
 ## 6. Đánh giá sẵn sàng
 
