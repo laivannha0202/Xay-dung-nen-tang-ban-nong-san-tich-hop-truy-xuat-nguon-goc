@@ -14,6 +14,13 @@
     },
 
     "assetBundlePatterns": ["**/*"],
+    "plugins": [
+      ["expo-image-picker", {
+        "photosPermission": "Cho phép chọn ảnh làm bằng chứng khiếu nại.",
+        "cameraPermission": false,
+        "microphonePermission": false
+      }]
+    ],
     "ios": {
       "supportsTablet": true,
       "infoPlist": {

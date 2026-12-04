@@ -13,6 +13,7 @@
  * whose laboratory name says DEMO — the UI renders it as illustrative, not as a real document.
  */
 import { one, pool, q } from '../db.js'
+import { config } from '../config.js'
 import { ensureFarm, type FarmKey } from './demo-farms.js'
 
 const day = 86_400_000
@@ -156,6 +157,7 @@ const REVIEWS: Record<string, { rating: number; comment: string }> = {
 }
 
 async function main() {
+  if (config.isProd) throw new Error('Demo seed is disabled in production')
   const admin = await one<{ id: string }>(`SELECT id FROM users WHERE role='ADMIN' ORDER BY created_at LIMIT 1`)
   if (!admin) throw new Error('No ADMIN user: run the normal seed first.')
   const warehouse = await one<{ id: string }>(`SELECT id FROM warehouses ORDER BY code LIMIT 1`)

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Image, Linking, Pressable, RefreshControl, ScrollView, Share, StyleSheet, Text, View } from 'react-native'
 import Ionicons from '@expo/vector-icons/Ionicons'
+import * as ImagePicker from 'expo-image-picker'
 import type { Address, Order, OrderSummary, ProductDetail, Quote, TracePayload, Voucher } from './types'
 import { ApiError, API_BASE, api } from './api'
 import { useAuth } from './auth'
@@ -25,7 +26,7 @@ import {
   KpiTile,
   SectionLabel,
 } from './ui'
-import { ScanScreen } from './screens2'
+import { AccountScreen, ScanScreen } from './screens2'
 import {
   AddressBookScreen,
   ComplaintDetailScreen,
@@ -82,6 +83,8 @@ export function Screen({ nav, route }: { nav: Nav; route: Route }) {
       return <ReviewsScreen />
     case 'complaints':
       return <ComplaintsScreen nav={nav} />
+    case 'traceComplaint':
+      return <TraceComplaintScreen nav={nav} route={route} />
     case 'complaint':
       return <ComplaintDetailScreen id={route.id} />
     case 'profile':
@@ -892,6 +895,10 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
           )
         })}
       </Card>
+      {o.needs_reallocation && <Badge label="Đơn đang chờ đổi lô" tone="warn" />}
+      {!o.needs_reallocation && o.batch_changed_at && o.status !== 'CANCELLED' && (
+        <Text style={s.muted}>Đơn đã được cập nhật lô giao ngày {dateVN(o.batch_changed_at)}.</Text>
+      )}
       {!!o.recalled_batches?.length && (
         <View style={s.alert}>
           <Text style={s.alertTitle}>Lô đã giao thuộc diện thu hồi</Text>
@@ -976,7 +983,7 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
         {paid > 0 && <Row label="Đã thanh toán" value={vnd(paid)} />}
         {due > 0 && <Row label="Còn phải trả khi nhận hàng" value={vnd(due)} />}
       </Card>
-      {o.payment_method === 'BANK_TRANSFER' && o.payment_status === 'UNPAID' && (
+      {o.payment_method === 'BANK_TRANSFER' && o.payment_status === 'UNPAID' && !['CANCELLED', 'DELIVERY_FAILED'].includes(o.status) && (
         <Text style={s.muted}>
           Đơn chuyển khoản được xác nhận thủ công. Ghi mã đơn {o.code} trong nội dung chuyển khoản.
         </Text>
@@ -1010,6 +1017,65 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
   )
 }
 
+function TraceComplaintScreen({ nav, route }: { nav: Nav; route: Extract<Route, { name: 'traceComplaint' }> }) {
+  const { user } = useAuth()
+  const [type, setType] = useState('QUALITY')
+  const [description, setDescription] = useState('')
+  const [photo, setPhoto] = useState<ImagePicker.ImagePickerAsset | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  if (!user) return <AccountScreen nav={nav} />
+
+  async function pickPhoto() {
+    setError(null)
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.8 })
+      const selected = result.assets?.[0]
+      if (!selected) return
+      if (selected.fileSize && selected.fileSize > 8 * 1024 * 1024) {
+        setError('Ảnh đính kèm tối đa 8 MB.')
+        return
+      }
+      setPhoto(selected)
+    } catch {
+      setError('Không mở được thư viện ảnh.')
+    }
+  }
+
+  async function submit() {
+    setBusy(true)
+    setError(null)
+    try {
+      const files: Array<{ url: string }> = []
+      if (photo) {
+        const form = new FormData()
+        if (photo.file) form.append('file', photo.file)
+        else form.append('file', { uri: photo.uri, name: photo.fileName ?? 'anh-khieu-nai.jpg', type: photo.mimeType ?? 'image/jpeg' } as unknown as Blob)
+        files.push(await api<{ url: string }>('/uploads', { method: 'POST', body: form }))
+      }
+      await api('/me/complaints', { method: 'POST', body: { batch_id: route.batchId, type, description: description.trim(), files } })
+      nav.replace({ name: 'complaints' })
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Không gửi được khiếu nại.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Scroll>
+      <Text style={s.h1}>Báo cáo vấn đề</Text>
+      <Text style={s.muted}>{route.productName} · Lô {route.batchCode}</Text>
+      <Choice label="Loại vấn đề" value={type} options={COMPLAINT_TYPES} onChange={setType} />
+      <Field label="Mô tả" value={description} onChangeText={setDescription} placeholder="Tối thiểu 10 ký tự" maxLength={2000} />
+      <Button label={photo ? 'Đổi ảnh đính kèm' : 'Đính kèm ảnh JPG hoặc PNG'} variant="secondary" onPress={() => void pickPhoto()} disabled={busy} />
+      {photo && <Button label="Bỏ ảnh" variant="ghost" onPress={() => setPhoto(null)} disabled={busy} />}
+      <ErrorText message={error} />
+      <Button label="Gửi khiếu nại" onPress={() => void submit()} disabled={description.trim().length < 10} busy={busy} />
+    </Scroll>
+  )
+}
+
 export function TraceScreen({ nav, token }: { nav: Nav; token: string }) {
   const { data, error, reload } = useFetch<TracePayload>(() => api<TracePayload>(`/t/${encodeURIComponent(token)}`), [token])
 
@@ -1021,21 +1087,23 @@ export function TraceScreen({ nav, token }: { nav: Nav; token: string }) {
     )
   }
 
-  const recalled = data.recall || data.batch.safety_status === 'RECALLED'
+  const recalled = data.alert?.level === 'RECALL'
+  const openComplaint = () => nav.push({
+    name: 'traceComplaint', batchId: data.batch.id, batchCode: data.batch.code, productName: data.product.name,
+  })
 
   return (
     <Scroll reload={reload}>
-      {recalled && (
+      {data.alert && (
         <View style={s.alert}>
-          <Text style={s.alertTitle}>Lô hàng đang bị thu hồi</Text>
-          <Text style={s.body}>{data.recall?.reason ?? data.alert ?? 'Lô hàng đã bị thu hồi.'}</Text>
-          <Text style={s.body}>
-            Ngừng sử dụng sản phẩm và liên hệ bộ phận hỗ trợ AgriMarket để được đổi trả. Tiền chỉ được hoàn sau khi
-            bộ phận hỗ trợ xác nhận xử lý.
-          </Text>
-          <Button label="Gửi khiếu nại về lô này" variant="secondary" onPress={() => nav.push({ name: 'complaints' })} />
+          <Text style={s.alertTitle}>{data.alert.title}</Text>
+          <Text style={s.body}>{data.alert.message}</Text>
+          {data.alert.reason && <Text style={s.body}>{data.alert.reason}</Text>}
+          {recalled && <Button label="Gửi khiếu nại về lô này" variant="secondary" onPress={openComplaint} />}
         </View>
       )}
+      {data.qr_status !== 'ACTIVE' && <Badge label={data.qr_status === 'REPLACED' ? 'Tem đã được thay thế' : 'Tem đã bị vô hiệu hóa'} tone="warn" />}
+      {data.batch.is_demo && data.alert?.level !== 'DEMO' && <Badge label="Hồ sơ minh họa" tone="warn" />}
 
       <Text style={s.kicker}>Hồ sơ truy xuất nguồn gốc</Text>
       <Text style={s.h1}>{data.product.name}</Text>
@@ -1045,7 +1113,7 @@ export function TraceScreen({ nav, token }: { nav: Nav; token: string }) {
       <View style={s.wrap}>
         <Badge
           label={data.batch.is_expired ? 'Đã hết hạn sử dụng' : 'Trong hạn sử dụng'}
-          tone={data.batch.is_expired ? 'danger' : 'leaf'}
+          tone={data.batch.is_expired ? 'danger' : data.alert ? 'muted' : 'leaf'}
         />
         <Badge label={`Kiểm nghiệm: ${data.batch.quality_status === 'PASS' ? 'Đạt' : data.batch.quality_status}`} tone="muted" />
       </View>
@@ -1124,7 +1192,7 @@ export function TraceScreen({ nav, token }: { nav: Nav; token: string }) {
         <Card key={t.id}>
           <View style={s.between}>
             <Text style={s.cardTitle}>{t.laboratory ?? 'Phòng kiểm nghiệm'}</Text>
-            <Badge label={t.overall_result} tone={t.overall_result === 'PASS' ? 'leaf' : 'warn'} />
+            <Badge label={t.overall_result} tone={t.overall_result === 'PASS' && !data.alert ? 'leaf' : 'warn'} />
           </View>
           <Text style={s.muted}>Lấy mẫu {dateVN(t.sampled_at)}</Text>
           {t.is_demo && <Badge label="Phiếu minh hoạ (DEMO)" tone="warn" />}
@@ -1152,7 +1220,7 @@ export function TraceScreen({ nav, token }: { nav: Nav; token: string }) {
         <Text style={s.muted}>
           Khiếu nại sẽ được gắn trực tiếp với lô {data.batch.code} để bộ phận hỗ trợ kiểm tra đúng hồ sơ.
         </Text>
-        <Button label="Báo cáo vấn đề" variant="secondary" onPress={() => nav.push({ name: 'complaints' })} />
+        <Button label="Báo cáo vấn đề" variant="secondary" onPress={openComplaint} />
       </Card>
     </Scroll>
   )

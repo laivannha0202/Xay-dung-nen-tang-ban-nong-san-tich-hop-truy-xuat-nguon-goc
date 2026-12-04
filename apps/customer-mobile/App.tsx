@@ -104,11 +104,13 @@ function Shell() {
   const lastUser = useRef(userId)
   useEffect(() => {
     if (lastUser.current === userId) return
+    const keepTraceComplaint = !lastUser.current && userId && top?.name === 'traceComplaint'
     lastUser.current = userId
+    if (keepTraceComplaint) return
     setNavState(HOME_STATE)
     setTerm('')
     setExitAsk(false)
-  }, [userId])
+  }, [top?.name, userId])
 
   if (booting || !fontsLoaded) {
     return (

@@ -1,4 +1,5 @@
 import Link from 'next/link'
+import type { TracePayload } from '@agrimarket/core'
 import { notFound } from 'next/navigation'
 import { serverFetch, API_BASE } from '@/lib/api'
 import { currentCustomer } from '@/lib/session'
@@ -66,8 +67,9 @@ interface Trace {
     is_demo: boolean
   }>
   certificates: Array<{ type: string; number: string; issuer: string | null; valid_from: string; valid_until: string | null; scope: string | null }>
-  alert: { level: 'RECALL' | 'HOLD' | 'EXPIRED'; title: string; message: string } | null
-  recall: { reason: string | null; severity: string | null; started_at: string | null } | null
+  alert: TracePayload['alert']
+  qr_status: TracePayload['qr_status']
+  recall: TracePayload['recall']
 }
 
 interface Metric {
@@ -97,6 +99,9 @@ const ALERT_STYLE: Record<string, string> = {
   RECALL: 'border-rose-300 bg-rose-50 text-rose-900',
   HOLD: 'border-sand-200 bg-sand-50 text-sand-700',
   EXPIRED: 'border-ink-300 bg-ink-100 text-ink-900',
+  FAILED: 'border-rose-300 bg-rose-50 text-rose-900',
+  NEAR_EXPIRY: 'border-sand-200 bg-sand-50 text-sand-700',
+  DEMO: 'border-sand-200 bg-sand-50 text-sand-700',
 }
 
 /** Measured value as a share of the legal limit — a derived ratio, not an invented figure. */
@@ -120,6 +125,7 @@ export default async function TracePage({ params }: { params: Promise<{ token: s
   const image = mediaUrl(trace.product.image)
   const address = [trace.farm?.commune, trace.farm?.district, trace.farm?.province].filter(Boolean).join(', ')
   const recalled = Boolean(trace.recall) || trace.alert?.level === 'RECALL'
+  const blocked = trace.batch.safety_status !== 'NORMAL' || trace.batch.quality_status !== 'PASS' || trace.batch.is_expired
 
   /* Eight-step passport journey. `done` is data-driven: no step is shown as complete
      unless the API returned the record that proves it. */
@@ -149,8 +155,8 @@ export default async function TracePage({ params }: { params: Promise<{ token: s
     },
     {
       label: 'Phân phối',
-      done: trace.batch.publication_status === 'PUBLISHED' && !recalled,
-      note: recalled ? 'Đã dừng bán' : 'Đang bán tại AgriMarket',
+      done: trace.batch.publication_status === 'PUBLISHED' && !blocked,
+      note: blocked ? 'Đã dừng bán' : 'Có hồ sơ công khai',
     },
   ]
 
@@ -175,6 +181,11 @@ export default async function TracePage({ params }: { params: Promise<{ token: s
             )}
           </div>
         </div>
+      )}
+      {trace.qr_status !== 'ACTIVE' && (
+        <p role="status" className="rounded-xl border border-sand-200 bg-sand-50 p-3 text-sm text-sand-700">
+          {trace.qr_status === 'REPLACED' ? 'Tem này đã được thay thế.' : 'Tem này đã bị vô hiệu hóa.'}
+        </p>
       )}
 
       {/* Illustrative rows are labelled before any provenance detail, but after a recall. */}
@@ -215,8 +226,8 @@ export default async function TracePage({ params }: { params: Promise<{ token: s
               Lô {trace.batch.code} <span className="text-ink-300">·</span> SKU {trace.product.sku}
             </p>
             <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
-              <StatusPill value={trace.batch.safety_status} label={SAFETY[trace.batch.safety_status]} />
-              <StatusPill value={trace.batch.quality_status} label={QUALITY[trace.batch.quality_status]} />
+              {(!blocked || trace.batch.safety_status !== 'NORMAL') && <StatusPill value={trace.batch.safety_status} label={SAFETY[trace.batch.safety_status]} />}
+              {(!blocked || trace.batch.quality_status !== 'PASS') && <StatusPill value={trace.batch.quality_status} label={QUALITY[trace.batch.quality_status]} />}
               {trace.batch.is_expired && <Badge tone="neutral">Đã hết hạn</Badge>}
               {trace.batch.is_demo && <Badge tone="warning">Dữ liệu minh hoạ</Badge>}
               {trace.recall && <Badge tone="danger">Đã thu hồi</Badge>}
@@ -225,7 +236,7 @@ export default async function TracePage({ params }: { params: Promise<{ token: s
               {[
                 ['Thu hoạch', dateVN(trace.batch.harvest_date)],
                 ['Hạn sử dụng', dateVN(trace.batch.expiry_date)],
-                ['Khối lượng lô', `${trace.batch.harvested_qty} kg`],
+                ['Sản lượng lô', `${trace.batch.harvested_qty} ${trace.product.unit}`],
                 ['Đóng gói', trace.batch.pack_date ? dateVN(trace.batch.pack_date) : '—'],
               ].map(([label, value]) => (
                 <div key={label}>
@@ -492,7 +503,7 @@ export default async function TracePage({ params }: { params: Promise<{ token: s
       <section className="space-y-2">
         <h2 className="text-center text-sm font-medium text-ink-800">Có vấn đề với lô này?</h2>
         {user ? (
-          <ComplaintFromTrace batchId={trace.batch.id} batchCode={trace.batch.code} />
+          <ComplaintFromTrace batchId={trace.batch.id} batchCode={trace.batch.code} token={token} />
         ) : (
           <div className="rounded-[var(--radius-panel)] bg-white p-6 text-center text-sm text-ink-600">
             <p>Đăng nhập để gửi khiếu nại gắn trực tiếp với lô {trace.batch.code}.</p>

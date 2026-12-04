@@ -26,6 +26,8 @@ export function Act({
   confirmText,
   className = 'btn-secondary',
   promptLabel,
+  promptField,
+  promptMinLength = 5,
   disabled,
 }: {
   path: string
@@ -35,6 +37,8 @@ export function Act({
   confirmText?: string
   className?: string
   promptLabel?: string
+  promptField?: string
+  promptMinLength?: number
   disabled?: boolean
 }) {
   const [busy, setBusy] = useState(false)
@@ -74,11 +78,12 @@ export function Act({
             onSubmit={(e) => {
               e.preventDefault()
               const text = (reason ?? '').trim()
-              if (text.length < 5) {
-                setError('Cần nhập tối thiểu 5 ký tự.')
+              if (text.length < promptMinLength) {
+                setError(`Cần nhập tối thiểu ${promptMinLength} ký tự.`)
                 return
               }
-              void submit({ ...(body as Record<string, unknown> | undefined), reason: text, summary: text, resolution: text })
+              const value = promptField ? { [promptField]: text } : { reason: text, summary: text, resolution: text }
+              void submit({ ...(body as Record<string, unknown> | undefined), ...value })
             }}
           >
             <label className="label" htmlFor={`reason-${path}`}>
@@ -192,6 +197,8 @@ export function CreateForm({
   collapsible = true,
   preset,
   defaultOpen,
+  requestKeyField,
+  localDateTimeFields = [],
 }: {
   path: string
   title: string
@@ -202,22 +209,26 @@ export function CreateForm({
   preset?: Record<string, unknown>
   /** Deep links that already know the context open the form straight away. */
   defaultOpen?: boolean
+  requestKeyField?: string
+  localDateTimeFields?: string[]
 }) {
   const [open, setOpen] = useState(defaultOpen || !collapsible)
   const guard = useDirtyGuard()
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const request = useRef<{ payload: string; key: string } | null>(null)
 
   async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const form = e.currentTarget
     const raw = Object.fromEntries(new FormData(form).entries()) as Record<string, string>
     const payload: Record<string, unknown> = {}
-    const numeric = ['base_price_vnd', 'shelf_life_days', 'harvested_qty', 'area_ha', 'quantity', 'quantity_delta',
+    const numeric = ['base_price_vnd', 'shelf_life_days', 'harvested_qty', 'area_ha', 'quantity', 'quantity_delta', 'amount_vnd', 'counted_qty',
       'value', 'usage_limit', 'min_subtotal_vnd', 'sort_order', 'latitude', 'longitude', 'discount_percent', 'isolation_days']
     for (const [k, v] of Object.entries(raw)) {
       if (v === '') continue
       if (numeric.includes(k)) payload[k] = Number(v)
+      else if (localDateTimeFields.includes(k)) payload[k] = `${v.length === 16 ? `${v}:00` : v}+07:00`
       else if (v === 'true' || v === 'false') payload[k] = v === 'true'
       else payload[k] = v
     }
@@ -225,6 +236,11 @@ export function CreateForm({
     setBusy(true)
     setError(null)
     try {
+      if (requestKeyField) {
+        const serialized = JSON.stringify(payload)
+        if (request.current?.payload !== serialized) request.current = { payload: serialized, key: crypto.randomUUID() }
+        payload[requestKeyField] = request.current.key
+      }
       await api(path, { method: 'POST', body: JSON.stringify(payload) })
       guard.clear()
       window.location.reload()

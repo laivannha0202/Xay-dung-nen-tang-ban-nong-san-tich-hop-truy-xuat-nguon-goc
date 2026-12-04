@@ -9,10 +9,11 @@ import { config } from '../config.js'
  * a stray `pnpm db:seed` against a real DB would otherwise TRUNCATE everything.
  */
 function assertSeedable() {
+  if (config.isProd) throw new Error('Refusing to seed: demo seed is disabled in production')
   const env = process.env.NODE_ENV ?? 'development'
   if (process.env.ALLOW_DESTRUCTIVE_SEED === 'yes' || env === 'test' || env === 'demo') return
   throw new Error(
-    `Refusing to seed: TRUNCATE would wipe "${process.env.DATABASE_URL ?? 'the default database'}". ` +
+    'Refusing to seed: TRUNCATE would wipe the configured database. ' +
       'Use NODE_ENV=test|demo or ALLOW_DESTRUCTIVE_SEED=yes on a disposable database.',
   )
 }
@@ -493,6 +494,12 @@ async function main() {
              UNION ALL
              SELECT 'batch', substring(code FROM 4 FOR 4)::int, substring(code FROM 9)::int
                FROM batches WHERE code ~ '^LO-[0-9]{4}-[0-9]+$'
+             UNION ALL
+             SELECT 'order', substring(code FROM 5 FOR 4)::int, substring(code FROM 10)::int
+               FROM orders WHERE code ~ '^AGM-[0-9]{4}-[0-9]+$'
+             UNION ALL
+             SELECT 'complaint', substring(code FROM 4 FOR 4)::int, substring(code FROM 9)::int
+               FROM complaints WHERE code ~ '^KN-[0-9]{4}-[0-9]+$'
             ) k
       GROUP BY k.kind, k.year
      ON CONFLICT (kind, year) DO UPDATE SET last_value = GREATEST(code_sequences.last_value, EXCLUDED.last_value)`,

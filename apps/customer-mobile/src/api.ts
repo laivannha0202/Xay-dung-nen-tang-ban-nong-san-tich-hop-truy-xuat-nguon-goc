@@ -36,14 +36,15 @@ interface Init extends Omit<RequestInit, 'body'> {
 /** Bearer-authenticated JSON call; the token is held in memory + SecureStore by the caller. */
 export async function api<T>(path: string, init: Init = {}): Promise<T> {
   const headers: Record<string, string> = { accept: 'application/json' }
-  if (init.body !== undefined) headers['content-type'] = 'application/json'
+  const multipart = init.body instanceof FormData
+  if (init.body !== undefined && !multipart) headers['content-type'] = 'application/json'
   if (token) headers.authorization = `Bearer ${token}`
   let res: Response
   try {
     res = await fetch(`${API_BASE}${path}`, {
       ...init,
       headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
-      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      body: multipart ? init.body as FormData : init.body === undefined ? undefined : JSON.stringify(init.body),
     })
   } catch {
     // Network failure gets its own code: the caller cannot know whether the server acted.

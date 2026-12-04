@@ -21,6 +21,7 @@ export interface OrderDetail {
   placed_at: string
   cancel_reason: string | null
   needs_reallocation: boolean
+  batch_changed_at: string | null
   recalled_batches: string[]
   address_snapshot: Record<string, string>
   lines: Array<{
@@ -95,6 +96,9 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
         <Alert tone="warning">
           Lô của một sản phẩm đang bị tạm giữ hoặc thu hồi. Nhân viên sẽ liên hệ đổi lô hoặc hoàn tiền.
         </Alert>
+      )}
+      {!order.needs_reallocation && order.batch_changed_at && order.status !== 'CANCELLED' && (
+        <Alert tone="info">Đơn đã được cập nhật lô giao ngày {dateTimeVN(order.batch_changed_at)}.</Alert>
       )}
       {order.recalled_batches.length > 0 && (
         <Alert tone="danger">

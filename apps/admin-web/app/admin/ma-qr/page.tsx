@@ -31,7 +31,7 @@ export default async function AdminQrCodes() {
       <PageHeader
         title="Mã QR truy xuất"
         breadcrumb="Truy xuất / Mã QR"
-        description="Mỗi lô đã công khai có một tem QR. Tạo lại token sẽ làm tem cũ ngừng hoạt động — chỉ dùng khi tem bị lộ."
+        description="Mỗi lô có một tem hiện hành. Tem đã thay thế vẫn hiển thị hồ sơ và cảnh báo của lô."
         actions={<Badge tone="neutral">{rows.length} tem</Badge>}
       />
 
@@ -72,7 +72,10 @@ export default async function AdminQrCodes() {
                     </Link>
                     <p className="text-xs text-ink-500">{qr.product_name}</p>
                   </td>
-                  <td className="max-w-40 truncate font-mono text-xs text-ink-500">{qr.token}</td>
+                  <td className="max-w-40 font-mono text-xs text-ink-500">
+                    <div className="truncate">{qr.token}</div>
+                    {qr.status !== 'ACTIVE' && <Badge tone="warning">{qr.status === 'REPLACED' ? 'Đã thay thế' : 'Đã vô hiệu hóa'}</Badge>}
+                  </td>
                   <td className="text-right tabular-nums">{qr.scan_count}</td>
                   <td className="text-xs text-ink-500">{qr.last_scan ? dateTimeVN(qr.last_scan) : '—'}</td>
                   <td>
@@ -86,15 +89,15 @@ export default async function AdminQrCodes() {
                       <a href={`${CUSTOMER_WEB}/t/${qr.token}`} target="_blank" rel="noreferrer" className="btn-ghost btn-sm">
                         Mở
                       </a>
-                      <a href={`${API_BASE}/admin/batches/${qr.batch_id}/label.pdf`} className="btn-secondary btn-sm" download target="_blank">
-                        PNG
-                      </a>
-                      <Act
+                      {qr.status === 'ACTIVE' && <a href={`${API_BASE}/admin/batches/${qr.batch_id}/label.pdf`} className="btn-secondary btn-sm" download target="_blank">
+                        PDF
+                      </a>}
+                      {qr.status === 'ACTIVE' && qr.safety_status === 'NORMAL' && qr.publication_status === 'PUBLISHED' && <Act
                         path={`/admin/qr-codes/${qr.id}/regenerate`}
-                        label="Tạo lại"
+                        label="Thay tem"
                         className="btn-ghost btn-sm"
-                        confirmText="Tạo lại token? Tem cũ sẽ không còn truy xuất được."
-                      />
+                        promptLabel="Lý do thay tem"
+                      />}
                     </div>
                   </td>
                 </tr>

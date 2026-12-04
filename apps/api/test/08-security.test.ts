@@ -205,7 +205,14 @@ describe('seed safety (§9 #11)', () => {
       ['--import', 'tsx', 'src/scripts/seed.ts'],
       {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
-        env: { ...process.env, NODE_ENV: 'production', DATABASE_URL: 'postgres://nobody@127.0.0.1:1/none' },
+        env: {
+          ...process.env,
+          NODE_ENV: 'production',
+          DATABASE_URL: 'postgres://nobody@127.0.0.1:1/none',
+          PUBLIC_WEB_URL: 'https://shop.example.invalid',
+          CORS_ORIGINS: 'https://shop.example.invalid',
+          ALLOW_DESTRUCTIVE_SEED: 'yes',
+        },
       },
       (err, stdout, stderr) => resolve(`${stdout}${stderr}${err ? 'ERR' : ''}`),
     )

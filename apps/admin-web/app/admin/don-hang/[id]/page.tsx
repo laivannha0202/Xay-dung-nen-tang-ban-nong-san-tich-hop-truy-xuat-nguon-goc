@@ -4,7 +4,7 @@ import { notFound } from 'next/navigation'
 import { authCookie } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
 import { vnd, qty, dateVN, dateTimeVN, ORDER_STATUS, PAYMENT_STATUS, SAFETY as SAFETY_LABEL, discountSplit, codDue } from '@/lib/format'
-import { Act, Field, PatchForm } from '@/components/admin-kit'
+import { Act, CreateForm, Field, PatchForm } from '@/components/admin-kit'
 import { ReallocateForm, RefundForm, ShipForm } from '@/components/admin-order-console'
 import { CopyButton, PrintButton } from '@/components/quick-tools'
 import { Alert, Badge, EmptyState, Kpi, PageHeader, SectionHeader, StatusPill } from '@agrimarket/ui'
@@ -42,9 +42,10 @@ interface Order {
   customer_name: string | null
   customer_phone: string | null
   address_snapshot: Record<string, string>
-  lines: Array<{ id: string; product_name: string; unit: string; quantity: string; unit_price_vnd: number; total_vnd: number; allocations: Allocation[] | null }>
+  lines: Array<{ id: string; product_id: string; product_name: string; unit: string; quantity: string; unit_price_vnd: number; total_vnd: number; allocations: Allocation[] | null }>
   payment: { paid_vnd: number; is_paid: boolean; method: string | null; reference: string | null; paid_at: string | null } | null
-  refunds: Array<{ id: string; amount_vnd: number; status: string; reason: string; created_at: string }>
+  refunds: Array<{ id: string; amount_vnd: number; status: string; reason: string; created_at: string; reference: string | null }>
+  late_transfers: Array<{ id: string; amount_vnd: number; reference: string; received_at: string; refunded_at: string | null; refund_reference: string | null }>
   shipment: { carrier: string; tracking_code: string; courier_name: string; status: string; delivered_at: string | null } | null
   movements: Array<{ id: string; type: string; quantity: string; on_hand_after: string; batch_code: string; occurred_at: string }>
   audit: Array<{ id: string; action: string; note: string; actor_email: string | null; created_at: string }>
@@ -53,8 +54,10 @@ interface Order {
 interface Inv {
   batch_id: string
   batch_code: string
-  product_name: string
-  available_qty: string
+  product_id: string
+  product_status: string
+  warehouse_status: string
+  available_qty: number
   quality_status: string
   publication_status: string
   safety_status: string
@@ -83,20 +86,23 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
   ])
   if (!o) notFound()
   const addr = o.address_snapshot as Record<string, string>
-  const sellable = (inv ?? []).filter(
-    (i) => i.quality_status === 'PASS' && i.publication_status === 'PUBLISHED' && i.safety_status === 'NORMAL' && !i.is_expired,
-  )
-  const allAllocations = o.lines.flatMap((l) => (l.allocations ?? []).map((a) => ({ ...a, product_name: l.product_name })))
-  const recalled = allAllocations.some((a) => a.safety_status === 'RECALLED')
+  const sellable = new Map<string, Inv>()
+  for (const i of inv ?? []) {
+    if (i.quality_status !== 'PASS' || i.publication_status !== 'PUBLISHED' || i.safety_status !== 'NORMAL'
+      || i.product_status !== 'ACTIVE' || i.warehouse_status !== 'ACTIVE' || i.is_expired || i.available_qty <= 0) continue
+    if (i.available_qty > (sellable.get(i.batch_id)?.available_qty ?? 0)) sellable.set(i.batch_id, i)
+  }
+  const allAllocations = o.lines.flatMap((l) => (l.allocations ?? []).map((a) => ({ ...a, product_name: l.product_name, product_id: l.product_id })))
+  const recalled = allAllocations.some((a) => a.status !== 'REPLACED' && a.safety_status === 'RECALLED')
   const refundedOrPending = o.refunds
     .filter((r) => ['PENDING', 'APPROVED', 'COMPLETED'].includes(r.status))
     .reduce((s, r) => s + r.amount_vnd, 0)
-  const maxRefund = Math.max(0, o.total_vnd - refundedOrPending)
+  const maxRefund = Math.max(0, (o.payment?.paid_vnd ?? 0) - refundedOrPending)
   const split = discountSplit(o)
   const cod = codDue({ ...o, paid_vnd: o.payment?.paid_vnd ?? 0 })
   const promotionHint =
     o.promotion_snapshot?.name ??
-    (maxRefund > 0 ? `Còn có thể hoàn ${vnd(maxRefund)}` : 'Đã hoàn đủ')
+    (maxRefund > 0 ? `Còn có thể hoàn ${vnd(maxRefund)}` : 'Không có hạn mức hoàn')
   const nextActions = NEXT_ACTION[o.status] ?? []
 
   return (
@@ -154,13 +160,18 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
         {nextActions.map((a) => (
           <Act key={a.path} path={`/admin/orders/${o.id}/${a.path}`} label={a.label} className="btn-primary" />
         ))}
-        {o.status === 'PREPARING' && <ShipForm orderId={o.id} carriers={carriers ?? []} />}
-        {o.payment_status === 'UNPAID' && (
+        {o.status === 'PREPARING' && !o.needs_reallocation && <ShipForm orderId={o.id} carriers={carriers ?? []} />}
+        {['PENDING', 'CONFIRMED', 'PREPARING'].includes(o.status) && (
+          <Act path={`/admin/orders/${o.id}/cancel`} label="Hủy đơn" className="btn-ghost text-rose-700" promptLabel="Lý do hủy đơn" />
+        )}
+        {o.payment_status === 'UNPAID' && !['CANCELLED', 'DELIVERY_FAILED'].includes(o.status) && (
           <Act
             path={`/admin/orders/${o.id}/payment`}
             label="Xác nhận đã thanh toán"
             className="btn-secondary"
             promptLabel="Mã giao dịch / tham chiếu chuyển khoản (có thể để trống):"
+            promptField="reference"
+            promptMinLength={0}
           />
         )}
         {o.shipment && (
@@ -227,12 +238,12 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
         </table>
       </section>
 
-      {(o.status === 'CONFIRMED' || o.status === 'PREPARING' || o.needs_reallocation) && (
+      {['PENDING', 'CONFIRMED', 'PREPARING'].includes(o.status) && (
         <section className="card-pad">
           <ReallocateForm
             orderId={o.id}
             allocations={allAllocations}
-            batches={sellable.map((i) => ({ id: i.batch_id, code: i.batch_code, product_name: i.product_name }))}
+            batches={Array.from(sellable.values(), (i) => ({ id: i.batch_id, code: i.batch_code, product_id: i.product_id, available_qty: i.available_qty }))}
           />
         </section>
       )}
@@ -315,13 +326,15 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
                   <span className="font-medium tabular-nums">{vnd(r.amount_vnd)}</span>
                   <StatusPill value={r.status} />
                   <span className="text-ink-600">{r.reason}</span>
+                  {r.reference && <span className="text-ink-600">Mã giao dịch {r.reference}</span>}
                   {r.status === 'PENDING' && (
                     <>
                       <Act path={`/admin/refunds/${r.id}/approve`} label="Duyệt" className="btn-ghost btn-sm" />
                       <Act path={`/admin/refunds/${r.id}/reject`} label="Từ chối" className="btn-ghost btn-sm text-rose-700" />
                     </>
                   )}
-                  {r.status === 'APPROVED' && <Act path={`/admin/refunds/${r.id}/complete`} label="Đã chuyển tiền" className="btn-ghost btn-sm" />}
+                  {r.status === 'APPROVED' && <Act path={`/admin/refunds/${r.id}/complete`} label="Đã chuyển tiền" className="btn-ghost btn-sm"
+                    promptLabel="Tham chiếu giao dịch hoàn tiền" promptField="reference" promptMinLength={3} />}
                 </li>
               ))}
             </ul>
@@ -333,6 +346,28 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
           )}
         </section>
       </div>
+
+      {o.status === 'CANCELLED' && o.payment_method === 'BANK_TRANSFER' && (
+        <section className="card-pad space-y-3">
+          <SectionHeader title="Chuyển khoản đến muộn" hint="Đối chiếu tiền nhận sau hủy và xác nhận giao dịch hoàn theo sao kê ngân hàng." />
+          {(o.late_transfers ?? []).map((t) => (
+            <div key={t.id} className="flex flex-wrap items-center gap-2 border-b border-ink-100 pb-2 text-sm">
+              <strong>{vnd(t.amount_vnd)}</strong> <span>{t.reference} · {dateTimeVN(t.received_at)}</span>
+              {t.refunded_at ? <span>Đã hoàn · {t.refund_reference} · {dateTimeVN(t.refunded_at)}</span> :
+                <Act path={`/admin/late-transfers/${t.id}/refund`} label="Xác nhận đã hoàn" className="btn-secondary btn-sm"
+                  promptLabel="Tham chiếu giao dịch hoàn tiền" promptField="reference" promptMinLength={3} />}
+            </div>
+          ))}
+          <CreateForm path={`/admin/orders/${o.id}/late-transfers`} title="Ghi nhận chuyển khoản đến muộn"
+            localDateTimeFields={['received_at']}
+            fields={<>
+              <Field label="Tiền thực nhận (₫)" name="amount_vnd" type="number" required />
+              <Field label="Tham chiếu trên sao kê" name="reference" required />
+              <Field label="Thời điểm nhận theo giờ Việt Nam" name="received_at" type="datetime-local" required />
+              <Field label="Lý do ghi nhận" name="reason" required />
+            </>} />
+        </section>
+      )}
 
       <div className="grid gap-3 lg:grid-cols-2">
         <section className="card-pad text-sm">

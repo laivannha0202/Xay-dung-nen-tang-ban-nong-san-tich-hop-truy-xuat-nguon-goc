@@ -14,6 +14,7 @@ export type Route =
   | { name: 'review'; orderLineId: string; productName: string }
   | { name: 'reviews' }
   | { name: 'complaints' }
+  | { name: 'traceComplaint'; batchId: string; batchCode: string; productName: string }
   | { name: 'complaint'; id: string }
   | { name: 'profile' }
   | { name: 'addresses' }
