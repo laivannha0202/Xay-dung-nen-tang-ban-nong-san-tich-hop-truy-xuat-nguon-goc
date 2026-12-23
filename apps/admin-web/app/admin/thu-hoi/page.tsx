@@ -30,7 +30,7 @@ export default async function AdminRecalls() {
       <PageHeader
         title="Thu hồi lô hàng"
         breadcrumb="Hàng hoá / Thu hồi"
-        description="Tạo đợt thu hồi từ trang chi tiết lô hàng. Hệ thống tự chặn bán, giải phóng đơn chưa xuất và lập danh sách khách đã nhận lô."
+        description="Tạo đợt thu hồi từ trang chi tiết lô hàng. Hệ thống tự chặn bán, giải phóng đơn chưa xuất và lập danh sách đơn cùng khách hàng bị ảnh hưởng."
         actions={
           <div className="flex gap-2">
             <Badge tone="neutral">{rows.length} đợt</Badge>

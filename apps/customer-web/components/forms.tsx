@@ -43,7 +43,7 @@ export function AddToCart({
       if (!authed) {
         await addGuest(
           { product_id: productId, quantity: 0, sku, name, slug, unit, base_price_vnd: basePrice, image, available },
-          Math.min(qty, available),
+          qty,
         )
       } else {
         await setQuantity(productId, Math.min(qty + current, available))
@@ -56,7 +56,9 @@ export function AddToCart({
           ? e.payload.code === 'UNAUTHENTICATED'
             ? 'Vui lòng đăng nhập để thêm vào giỏ.'
             : e.payload.message
-          : 'Không thêm được vào giỏ.',
+          : e instanceof Error
+            ? e.message
+            : 'Không thêm được vào giỏ.',
       )
       setState('idle')
     }

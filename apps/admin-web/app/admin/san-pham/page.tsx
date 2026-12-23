@@ -18,7 +18,8 @@ interface Product {
   shelf_life_days: number
   category_name: string
   image: string | null
-  available: string
+  sellable_qty: string
+  free_qty: string
   batch_count: number
   is_demo: boolean
 }
@@ -37,7 +38,7 @@ export default async function AdminProducts({ searchParams }: { searchParams: Pr
   ])
   const rows = list?.data ?? []
   const selling = rows.filter((p) => p.status === 'ACTIVE').length
-  const outOfStock = rows.filter((p) => Number(p.available) <= 0).length
+  const outOfStock = rows.filter((p) => Number(p.sellable_qty) <= 0).length
 
   return (
     <div className="space-y-5">
@@ -112,8 +113,8 @@ export default async function AdminProducts({ searchParams }: { searchParams: Pr
                     {p.requires_trace && <p className="text-xs text-ink-500">Bắt buộc truy xuất</p>}
                   </td>
                   <td className="text-right tabular-nums">
-                    {qty(p.available)} {p.unit}
-                    {Number(p.available) <= 0 && <p className="text-xs text-rose-600">Hết hàng</p>}
+                    {qty(p.sellable_qty)} {p.unit}
+                    {Number(p.sellable_qty) <= 0 && <p className="text-xs text-rose-600">Hết hàng</p>}
                   </td>
                   <td className="text-right tabular-nums text-ink-500">{p.batch_count}</td>
                   <td>

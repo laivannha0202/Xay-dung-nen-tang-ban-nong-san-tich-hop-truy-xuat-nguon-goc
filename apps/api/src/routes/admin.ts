@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { randomBytes } from 'node:crypto'
 import { z } from 'zod'
-import { one, q, tx, txq } from '../db.js'
+import { one, q, tx, txq, type Tx } from '../db.js'
 import { parse, pagination } from '../lib/validate.js'
 import { requireAdmin } from '../lib/auth.js'
 import { AppError, errors } from '../lib/errors.js'
@@ -23,6 +23,43 @@ const slugify = (s: string) =>
 
 const dateOnly = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Ngày phải có dạng YYYY-MM-DD')
 
+const chronologyError = (field: string, message: string) => new AppError(422, 'INVALID_DATA', message, { [field]: message })
+
+// Pesticide isolation: harvest_date must be on/after every PESTICIDE log's activity_at + isolation_days.
+const isolationOkSql = (b: string) => `(${b}.harvest_date >= COALESCE((SELECT max(cl.activity_at + cl.isolation_days) FROM cultivation_logs cl
+  WHERE cl.season_id=${b}.season_id AND cl.activity='PESTICIDE' AND cl.isolation_days IS NOT NULL), ${b}.harvest_date))`
+
+// A late pesticide log can make an already-harvested batch violate isolation: hold it and release pending orders.
+async function quarantineIsolationViolations(c: Tx, actorId: string, seasonId: string) {
+  const violating = await txq<{ id: string }>(c,
+    `SELECT b.id FROM batches b
+      WHERE b.season_id=$1 AND b.safety_status <> 'RECALLED' AND NOT ${isolationOkSql('b')}
+      ORDER BY b.id FOR UPDATE OF b`, [seasonId])
+  for (const b of violating) {
+    await txq(c, `UPDATE batches SET safety_status='HOLD' WHERE id=$1`, [b.id])
+    await batchEvent(c, b.id, 'ISOLATION_HOLD', 'Vi phạm thời gian cách ly thuốc BVTV',
+      'Nhật ký phun thuốc ghi nhận sau thu hoạch: lô bị tạm giữ', actorId)
+    await audit(c, actorId, 'batch.isolation_hold', 'batch', b.id, 'Nhật ký phun thuốc ghi muộn vi phạm cách ly', null, { season_id: seasonId })
+    const pending = await txq<{ order_id: string }>(c,
+      `SELECT o.id AS order_id FROM orders o WHERE o.status IN ('PENDING','CONFIRMED','PREPARING')
+        AND EXISTS (SELECT 1 FROM order_line_allocations a JOIN order_lines l ON l.id=a.order_line_id
+          WHERE l.order_id=o.id AND a.batch_id=$1 AND a.status='ACTIVE' AND a.reserved_qty>0 AND a.shipped_qty=0)
+        ORDER BY o.id FOR UPDATE`, [b.id])
+    for (const po of pending) {
+      await c.query('SAVEPOINT isolation_order')
+      try {
+        await releaseAllocations(c, po.order_id, 'NEEDS_REALLOCATION', b.id)
+        await txq(c, `UPDATE orders SET needs_reallocation=true WHERE id=$1`, [po.order_id])
+      } catch (e) {
+        if (!(e instanceof AppError) || e.code !== 'INVENTORY_MISMATCH') throw e
+        await c.query('ROLLBACK TO SAVEPOINT isolation_order')
+        await audit(c, actorId, 'stock.recall_reconciliation_required', 'order', po.order_id,
+          'Tồn giữ chỗ lệch phân bổ khi giữ lô vi phạm cách ly.', null, { batch_id: b.id })
+      }
+    }
+  }
+}
+
 export async function adminRoutes(app: FastifyInstance) {
   // ================= ADM-01 Dashboard =================
   app.get('/admin/dashboard', async (req) => {
@@ -31,27 +68,36 @@ export async function adminRoutes(app: FastifyInstance) {
       z.object({ from: dateOnly.optional(), to: dateOnly.optional() }).default({}),
       req.query ?? {},
     )
-    const params: unknown[] = []
-    let rangeSql = ''
-    if (range.from) {
-      params.push(range.from)
-      rangeSql += ` AND o.placed_at >= $${params.length}::date`
+    // Business dates are Asia/Ho_Chi_Minh calendar days: a payment/refund counts on the day it was paid/completed.
+    const rangeFor = (col: string) => {
+      const p: unknown[] = []
+      let sql = ''
+      if (range.from) {
+        p.push(range.from)
+        sql += ` AND (${col} AT TIME ZONE 'Asia/Ho_Chi_Minh')::date >= $${p.length}::date`
+      }
+      if (range.to) {
+        p.push(range.to)
+        sql += ` AND (${col} AT TIME ZONE 'Asia/Ho_Chi_Minh')::date <= $${p.length}::date`
+      }
+      return { sql, params: p }
     }
-    if (range.to) {
-      params.push(range.to)
-      rangeSql += ` AND o.placed_at < ($${params.length}::date + interval '1 day')`
-    }
+    const payRange = rangeFor('p.paid_at')
+    const refundRange = rangeFor('r.completed_at')
+    const orderRange = rangeFor('o.placed_at')
 
-    const revenue = await one<{ gross: number; refunded: number; net: number }>(
-      `SELECT
-        COALESCE((SELECT SUM(p.amount_vnd) FROM payments p JOIN orders o ON o.id=p.order_id
-                  WHERE p.status='PAID' AND NOT o.is_demo ${rangeSql}),0)::int AS gross,
-        COALESCE((SELECT SUM(r.amount_vnd) FROM refund_requests r JOIN orders o ON o.id=r.order_id
-                   WHERE r.status='COMPLETED' AND NOT o.is_demo ${rangeSql}),0)::int AS refunded,
-        0::int AS net`,
-      params,
+    const gross = await one<{ v: number }>(
+      `SELECT COALESCE(SUM(p.amount_vnd),0)::bigint AS v FROM payments p JOIN orders o ON o.id=p.order_id
+        WHERE p.status='PAID' AND NOT o.is_demo ${payRange.sql}`,
+      payRange.params,
     )
-    const net = (revenue?.gross ?? 0) - (revenue?.refunded ?? 0)
+    const refunded = await one<{ v: number }>(
+      `SELECT COALESCE(SUM(r.amount_vnd),0)::bigint AS v FROM refund_requests r JOIN orders o ON o.id=r.order_id
+        WHERE r.status='COMPLETED' AND NOT o.is_demo ${refundRange.sql}`,
+      refundRange.params,
+    )
+    const revenue = { gross: gross?.v ?? 0, refunded: refunded?.v ?? 0 }
+    const net = revenue.gross - revenue.refunded
 
     const orders = await one(
       `SELECT
@@ -60,8 +106,8 @@ export async function adminRoutes(app: FastifyInstance) {
          COUNT(*) FILTER (WHERE status='SHIPPING')::int AS shipping,
          COUNT(*) FILTER (WHERE status IN ('DELIVERED','COMPLETED'))::int AS delivered,
          COUNT(*)::int AS total
-      FROM orders o WHERE NOT o.is_demo ${rangeSql}`,
-      params,
+      FROM orders o WHERE NOT o.is_demo ${orderRange.sql}`,
+      orderRange.params,
     )
     const batches = await one(
       `SELECT
@@ -71,7 +117,9 @@ export async function adminRoutes(app: FastifyInstance) {
          COUNT(*) FILTER (WHERE safety_status='HOLD')::int AS on_hold,
          COUNT(*) FILTER (WHERE safety_status='RECALLED')::int AS recalled,
          COUNT(*) FILTER (WHERE expiry_date < ${TODAY})::int AS expired,
-         COUNT(*) FILTER (WHERE expiry_date >= ${TODAY} AND expiry_date <= ${TODAY} + 7)::int AS near_expiry
+         COUNT(*) FILTER (WHERE expiry_date >= ${TODAY} AND expiry_date <= ${TODAY} + 7)::int AS near_expiry,
+         (SELECT COUNT(DISTINCT b.id)::int FROM batches b JOIN products p ON p.id=b.product_id
+            JOIN inventory i ON i.batch_id=b.id WHERE ${SELLABLE_SQL}) AS selling
        FROM batches b`,
     )
     const alerts = await q(
@@ -93,26 +141,28 @@ export async function adminRoutes(app: FastifyInstance) {
               COUNT(*) FILTER (WHERE status IN ('NEW','PROCESSING'))::int AS open_count FROM complaints`,
     )
     // 14 ngày gần nhất: đơn đặt và doanh thu đã thu, để dashboard vẽ biểu đồ từ dữ liệu thật.
-    const series = await q<{ day: string; orders: number; revenue: number }>(
-      `WITH days AS (
-         SELECT generate_series((now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date - 13,
-                                (now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date, interval '1 day')::date AS day
-       )
+    const series = await q<{ day: string; orders: number; gross: number; refunded: number }>(
+      `WITH days AS (SELECT generate_series(${TODAY} - 13, ${TODAY}, interval '1 day')::date AS day)
       SELECT d.day::text AS day,
-             COUNT(o.id)::int AS orders,
-             COALESCE(SUM(CASE WHEN o.payment_status = 'PAID' THEN o.total_vnd ELSE 0 END), 0)::int AS revenue
-        FROM days d
-        LEFT JOIN orders o
-          ON (o.placed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = d.day AND NOT o.is_demo
-       GROUP BY d.day ORDER BY d.day`,
+             (SELECT COUNT(*)::int FROM orders o WHERE NOT o.is_demo
+                AND (o.placed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = d.day) AS orders,
+             (SELECT COALESCE(SUM(p.amount_vnd),0)::bigint FROM payments p JOIN orders o ON o.id=p.order_id
+                WHERE p.status='PAID' AND NOT o.is_demo
+                  AND (p.paid_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = d.day) AS gross,
+             (SELECT COALESCE(SUM(r.amount_vnd),0)::bigint FROM refund_requests r JOIN orders o ON o.id=r.order_id
+                WHERE r.status='COMPLETED' AND NOT o.is_demo
+                  AND (r.completed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = d.day) AS refunded
+        FROM days d ORDER BY d.day`,
     )
+    // Top products count only lines the customer actually received, within the requested period.
     const topProducts = await q<{ name: string; qty: number; revenue: number }>(
-      `SELECT p.name, SUM(ol.quantity)::float AS qty, SUM(ol.quantity * ol.unit_price_vnd)::int AS revenue
+      `SELECT p.name, SUM(ol.quantity)::float AS qty, SUM(ol.total_vnd)::bigint AS revenue
          FROM order_lines ol
          JOIN orders o ON o.id = ol.order_id
          JOIN products p ON p.id = ol.product_id
-       WHERE NOT o.is_demo AND o.status NOT IN ('CANCELLED', 'DELIVERY_FAILED')
+       WHERE NOT o.is_demo AND o.status IN ('DELIVERED','COMPLETED') ${orderRange.sql}
         GROUP BY p.id, p.name ORDER BY revenue DESC LIMIT 5`,
+      orderRange.params,
     )
     // Queues the operator acts on today. Each one is a one-click filter on a list page;
     // counting them here keeps the dashboard honest about what is still waiting.
@@ -146,7 +196,7 @@ export async function adminRoutes(app: FastifyInstance) {
       complaints,
       queues,
       alerts,
-      series,
+      series: series.map((d) => ({ ...d, revenue: d.gross - d.refunded })),
       top_products: topProducts,
       range: { from: range.from ?? null, to: range.to ?? null },
     }
@@ -228,7 +278,9 @@ export async function adminRoutes(app: FastifyInstance) {
               p.shelf_life_days, c.name AS category_name, p.category_id,
               (SELECT url FROM product_images WHERE product_id=p.id ORDER BY sort_order LIMIT 1) AS image,
               COALESCE((SELECT SUM(i.on_hand_qty - i.reserved_qty) FROM inventory i JOIN batches b ON b.id=i.batch_id
-                         WHERE b.product_id=p.id AND ${SELLABLE_SQL}),0) AS available,
+                         WHERE b.product_id=p.id AND ${SELLABLE_SQL}),0) AS sellable_qty,
+              COALESCE((SELECT SUM(i.on_hand_qty - i.reserved_qty) FROM inventory i JOIN batches b ON b.id=i.batch_id
+                         WHERE b.product_id=p.id),0) AS free_qty,
               (SELECT COUNT(*)::int FROM batches b WHERE b.product_id=p.id) AS batch_count
          FROM products p JOIN categories c ON c.id=p.category_id
          ${whereSql} ORDER BY p.created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -300,8 +352,16 @@ export async function adminRoutes(app: FastifyInstance) {
       req.body,
     )
     await tx(async (c) => {
-      const before = await txq(c, `SELECT name, base_price_vnd, status FROM products WHERE id=$1`, [id])
+      const before = await txq(c, `SELECT name, base_price_vnd, status, unit FROM products WHERE id=$1`, [id])
       if (before.length === 0) throw errors.notFound('sản phẩm')
+      if (body.unit !== undefined && body.unit !== before[0]!.unit) {
+        const [used] = await txq<{ used: boolean }>(c, `SELECT (EXISTS (SELECT 1 FROM batches WHERE product_id=$1)
+            OR EXISTS (SELECT 1 FROM order_lines WHERE product_id=$1)
+            OR EXISTS (SELECT 1 FROM purchase_order_lines WHERE product_id=$1)) AS used`, [id])
+        if (used?.used) {
+          throw errors.conflict('PRODUCT_UNIT_LOCKED', 'Không đổi đơn vị khi sản phẩm đã có lô, đơn hàng hoặc đơn mua.')
+        }
+      }
       await txq(
         c,
         `UPDATE products SET
@@ -333,11 +393,14 @@ export async function adminRoutes(app: FastifyInstance) {
     const images = await q(`SELECT url, alt FROM product_images WHERE product_id=$1 ORDER BY sort_order`, [id])
     const batches = await q(
       `SELECT b.id, b.code, b.harvest_date, b.expiry_date, b.quality_status, b.publication_status, b.safety_status,
-              COALESCE(i.on_hand,0) AS on_hand, COALESCE(i.reserved,0) AS reserved,
-              COALESCE(i.on_hand,0) - COALESCE(i.reserved,0) AS available
-         FROM batches b LEFT JOIN LATERAL (
-           SELECT SUM(on_hand_qty) AS on_hand, SUM(reserved_qty) AS reserved FROM inventory WHERE batch_id=b.id
-         ) i ON true
+              COALESCE(inv.on_hand,0) AS on_hand, COALESCE(inv.reserved,0) AS reserved,
+              COALESCE(inv.free_qty,0) AS free_qty, COALESCE(inv.sellable_qty,0) AS sellable_qty
+         FROM batches b JOIN products p ON p.id=b.product_id LEFT JOIN LATERAL (
+           SELECT SUM(i.on_hand_qty) AS on_hand, SUM(i.reserved_qty) AS reserved,
+                  SUM(i.on_hand_qty - i.reserved_qty) AS free_qty,
+                  SUM(i.on_hand_qty - i.reserved_qty) FILTER (WHERE ${SELLABLE_SQL}) AS sellable_qty
+             FROM inventory i WHERE i.batch_id=b.id
+         ) inv ON true
         WHERE b.product_id=$1 ORDER BY b.created_at DESC`,
       [id],
     )
@@ -586,6 +649,7 @@ export async function adminRoutes(app: FastifyInstance) {
         isolation_days: 'Bắt buộc với hoạt động phun thuốc',
       })
     }
+    if (body.activity_at > todayVN()) throw chronologyError('activity_at', 'Ngày hoạt động không được sau hôm nay.')
     const row = await tx(async (c) => {
       const season = await txq(c, `SELECT id FROM crop_seasons WHERE id=$1`, [id])
       if (season.length === 0) throw errors.notFound('mùa vụ')
@@ -597,6 +661,7 @@ export async function adminRoutes(app: FastifyInstance) {
         [id, body.activity, body.activity_at, body.performer, body.materials,
          body.pesticide_name ?? null, body.isolation_days ?? null, body.note, s.sub],
       )
+      if (body.activity === 'PESTICIDE') await quarantineIsolationViolations(c, s.sub, id)
       return { id: r[0]!.id }
     })
     return reply.code(201).send(row)
@@ -670,7 +735,7 @@ export async function adminRoutes(app: FastifyInstance) {
     const row = await tx(async (c) => {
       const season = await txq<{ product_id: string; sown_at: string; product_name: string }>(
         c,
-        `SELECT cs.product_id, cs.sown_at, p.name AS product_name
+        `SELECT cs.product_id, to_char(cs.sown_at,'YYYY-MM-DD') AS sown_at, p.name AS product_name
            FROM crop_seasons cs JOIN products p ON p.id=cs.product_id WHERE cs.id=$1`,
         [body.season_id],
       )
@@ -711,11 +776,14 @@ export async function adminRoutes(app: FastifyInstance) {
           { harvest_date: `Không được trước ${minStr}` },
         )
       }
-      if (body.expiry_date <= body.harvest_date) {
-        throw new AppError(422, 'INVALID_DATA', 'Hạn dùng phải sau ngày thu hoạch.', {
-          expiry_date: 'Hạn dùng phải sau ngày thu hoạch',
-        })
+      if (body.harvest_date < season[0]!.sown_at) {
+        throw chronologyError('harvest_date', 'Ngày thu hoạch không được trước ngày gieo của mùa vụ.')
       }
+      if (body.harvest_date > todayVN()) throw chronologyError('harvest_date', 'Ngày thu hoạch không được sau hôm nay.')
+      if (body.pack_date < body.harvest_date) {
+        throw chronologyError('pack_date', 'Ngày đóng gói không được trước ngày thu hoạch.')
+      }
+      if (body.expiry_date <= body.pack_date) throw chronologyError('expiry_date', 'Hạn dùng phải sau ngày đóng gói.')
 
       const r = await txq<{ id: string }>(
         c,
@@ -811,8 +879,16 @@ export async function adminRoutes(app: FastifyInstance) {
     )
     const overall = body.metrics.some((m) => m.result === 'FAIL') ? 'FAIL' : 'PASS'
     const out = await tx(async (c) => {
-      const batch = await txq<{ code: string }>(c, `SELECT code FROM batches WHERE id=$1 FOR UPDATE`, [id])
+      const batch = await txq<{ code: string; harvest_date: string }>(
+        c, `SELECT code, to_char(harvest_date,'YYYY-MM-DD') AS harvest_date FROM batches WHERE id=$1 FOR UPDATE`, [id])
       if (batch.length === 0) throw errors.notFound('lô hàng')
+      if (body.sampled_at < batch[0]!.harvest_date) {
+        throw chronologyError('sampled_at', 'Ngày lấy mẫu không được trước ngày thu hoạch.')
+      }
+      if (body.resulted_at < body.sampled_at) {
+        throw chronologyError('resulted_at', 'Ngày có kết quả không được trước ngày lấy mẫu.')
+      }
+      if (body.resulted_at > todayVN()) throw chronologyError('resulted_at', 'Ngày có kết quả không được sau hôm nay.')
       const r = await txq<{ id: string }>(
         c,
         `INSERT INTO lab_tests (batch_id, laboratory, sampled_at, resulted_at, overall_result, attachment_url, notes)
@@ -864,6 +940,10 @@ export async function adminRoutes(app: FastifyInstance) {
       await txq(c, `UPDATE lab_tests SET is_effective=false WHERE batch_id=$1 AND is_effective`, [t.batch_id])
       await txq(c, `UPDATE lab_tests SET is_effective=true, confirmed_by=$2, confirmed_at=now() WHERE id=$1`, [id, s.sub])
       if (t.overall_result === 'PASS') {
+        const [iso] = await txq<{ ok: boolean }>(c, `SELECT ${isolationOkSql('b')} AS ok FROM batches b WHERE b.id=$1`, [t.batch_id])
+        if (!iso?.ok) {
+          throw errors.conflict('ISOLATION_VIOLATION', 'Lô vi phạm thời gian cách ly thuốc BVTV nên không thể mở lại.')
+        }
         // Reopening a HOLD batch requires this explicit Admin confirmation + reason (ADM-05-05).
         await txq(
           c,
@@ -889,12 +969,13 @@ export async function adminRoutes(app: FastifyInstance) {
     await tx(async (c) => {
       const rows = await txq<{
         code: string; quality_status: string; safety_status: string; publication_status: string
-        requires_trace: boolean; has_effective_pass: boolean; log_count: number
+        requires_trace: boolean; has_effective_pass: boolean; log_count: number; isolation_ok: boolean
       }>(
         c,
         `SELECT b.code, b.quality_status, b.safety_status, b.publication_status, p.requires_trace,
                 EXISTS (SELECT 1 FROM lab_tests t WHERE t.batch_id=b.id AND t.is_effective AND t.overall_result='PASS') AS has_effective_pass,
-                (SELECT COUNT(*)::int FROM cultivation_logs cl WHERE cl.season_id=b.season_id) AS log_count
+                (SELECT COUNT(*)::int FROM cultivation_logs cl WHERE cl.season_id=b.season_id) AS log_count,
+                ${isolationOkSql('b')} AS isolation_ok
            FROM batches b JOIN products p ON p.id=b.product_id WHERE b.id=$1 FOR UPDATE OF b`,
         [id],
       )
@@ -904,6 +985,7 @@ export async function adminRoutes(app: FastifyInstance) {
       if (b.quality_status !== 'PASS') missing.push('Lô phải có kết quả kiểm nghiệm Đạt')
       if (!b.has_effective_pass) missing.push('Chưa có phiếu kiểm nghiệm Đạt được xác nhận')
       if (b.safety_status !== 'NORMAL') missing.push('Lô đang bị tạm giữ hoặc thu hồi')
+      if (!b.isolation_ok) missing.push('Lô vi phạm thời gian cách ly thuốc BVTV')
       if (b.requires_trace && b.log_count === 0) missing.push('Thiếu nhật ký canh tác')
       if (missing.length > 0) {
         throw new AppError(422, 'INVALID_DATA', `Không thể công khai lô: ${missing.join('; ')}.`, undefined, { missing })
@@ -977,13 +1059,20 @@ export async function adminRoutes(app: FastifyInstance) {
       throw new AppError(422, 'INVALID_DATA', 'Chứng nhận phải gắn với nông trại hoặc lô hàng.')
     }
     // Check the owner first so a bad id is a 404, not a foreign-key 500.
+    if (body.valid_until && body.valid_until < body.valid_from) {
+      throw chronologyError('valid_until', 'Ngày hết hạn phải sau hoặc bằng ngày có hiệu lực.')
+    }
     if (body.farm_id) {
       const farm = await one(`SELECT 1 FROM farms WHERE id=$1`, [body.farm_id])
       if (!farm) throw errors.notFound('nông trại')
     }
     if (body.batch_id) {
-      const batch = await one(`SELECT 1 FROM batches WHERE id=$1`, [body.batch_id])
+      const batch = await one<{ farm_id: string }>(
+        `SELECT cs.farm_id FROM batches b JOIN crop_seasons cs ON cs.id=b.season_id WHERE b.id=$1`, [body.batch_id])
       if (!batch) throw errors.notFound('lô hàng')
+      if (body.farm_id && batch.farm_id !== body.farm_id) {
+        throw chronologyError('farm_id', 'Lô hàng không thuộc nông trại đã chọn.')
+      }
     }
     const r = await one<{ id: string }>(
       `INSERT INTO certificates (farm_id, batch_id, type, number, issuer, valid_from, valid_until, scope,

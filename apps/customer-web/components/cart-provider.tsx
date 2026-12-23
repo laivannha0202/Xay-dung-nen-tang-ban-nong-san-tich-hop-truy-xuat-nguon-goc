@@ -11,6 +11,7 @@ import {
   mergeGuestLines,
   parseGuestLines,
   parseMergeRecord,
+  setGuestLineQuantity,
   unsentLines,
   type Cart,
   type GuestLine,
@@ -33,6 +34,12 @@ interface CartState {
   clear: () => Promise<void>
   retrySync: () => void
   dismissRejected: () => void
+}
+
+// A refused quantity (non-positive, fractional for a countable unit, or no stock left) is reported, not saved.
+function guestLinesOrThrow(next: GuestLine[] | null): GuestLine[] {
+  if (!next) throw new Error('Số lượng không hợp lệ hoặc đã hết hàng trong giỏ.')
+  return next
 }
 
 const GUEST_KEY = 'agri.guest-cart.v1'
@@ -234,7 +241,9 @@ export function CartProvider({ customerId, children }: { customerId: string | nu
   const setQuantity = useCallback(
     async (productId: string, quantity: number) => {
       if (!customerId) {
-        persist(guest.map((l) => (l.product_id === productId ? { ...l, quantity } : l)).filter((l) => l.quantity > 0))
+        const line = guest.find((l) => l.product_id === productId)
+        if (!line) return
+        persist(guestLinesOrThrow(setGuestLineQuantity(guest, line, quantity)))
         return
       }
       epoch.current++
@@ -251,13 +260,11 @@ export function CartProvider({ customerId, children }: { customerId: string | nu
     [customerId, guest, persist, sync],
   )
 
+  // `quantity` is what the shopper adds; the line is capped to stock including what it already holds.
   const addGuest = useCallback(
     async (line: GuestLine, quantity: number) => {
-      const existing = guest.find((l) => l.product_id === line.product_id)
-      const next = existing
-        ? guest.map((l) => (l.product_id === line.product_id ? { ...l, quantity: l.quantity + quantity } : l))
-        : [...guest, { ...line, quantity }]
-      persist(next)
+      const held = guest.find((l) => l.product_id === line.product_id)?.quantity ?? 0
+      persist(guestLinesOrThrow(setGuestLineQuantity(guest, line, held + quantity)))
     },
     [guest, persist],
   )
@@ -292,7 +299,7 @@ export function CartProvider({ customerId, children }: { customerId: string | nu
     return merge.lines.length ? guestCart(merge.lines) : null
   }, [authed, server, guest, merge])
 
-  const count = useMemo(() => cart?.items.reduce((sum, item) => sum + item.quantity, 0) ?? 0, [cart])
+  const count = useMemo(() => cart?.items.length ?? 0, [cart])
 
   const value = useMemo(
     () => ({

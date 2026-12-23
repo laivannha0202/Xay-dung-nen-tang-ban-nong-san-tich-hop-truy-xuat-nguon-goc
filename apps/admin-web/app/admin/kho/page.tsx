@@ -127,6 +127,19 @@ export default async function AdminInventory({
         ))}
       </div>
 
+      <CreateForm
+        path="/admin/warehouses"
+        title="Thêm kho"
+        submitLabel="Tạo kho"
+        fields={
+          <>
+            <Field label="Mã kho" name="code" required placeholder="KHO-02" />
+            <Field label="Tên kho" name="name" required />
+            <Field label="Địa chỉ" name="address" />
+          </>
+        }
+      />
+
       <section className="card-pad">
         <SectionHeader title="Ghi nhận kho" hint="Nhập kho cộng tồn; điều chỉnh dùng cho hao hụt hoặc kiểm kê." />
         <div className="grid items-start gap-4 lg:grid-cols-2">

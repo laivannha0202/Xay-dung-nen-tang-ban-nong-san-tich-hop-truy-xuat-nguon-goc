@@ -2,7 +2,7 @@ import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { authCookie, requireAdmin } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
-import { vnd, qty, dateVN, dateTimeVN, STATUS_LABEL, PAYMENT_METHOD, discountSplit, codDue } from '@/lib/format'
+import { vnd, qty, dateVN, dateTimeVN, STATUS_LABEL, PAYMENT_METHOD, codDue } from '@/lib/format'
 import { PrintButton } from '@/components/quick-tools'
 import { PrintDoc, DocSection, DocFields, DocTable } from '@/components/print-doc'
 import { Alert } from '@agrimarket/ui'
@@ -13,6 +13,7 @@ interface Allocation {
   shipped_qty: string
   expiry_date: string
   safety_status: string
+  warehouse_name: string
 }
 interface Order {
   id: string
@@ -20,7 +21,10 @@ interface Order {
   status: string
   payment_status: string
   payment_method: string
+  gross_subtotal_vnd: number
+  batch_discount_vnd: number
   subtotal_vnd: number
+  /** Voucher discount only; lot markdown is batch_discount_vnd. */
   discount_vnd: number
   ship_fee_vnd: number
   total_vnd: number
@@ -32,6 +36,8 @@ interface Order {
   address_snapshot: Record<string, string>
   promotion_snapshot: { code?: string; name?: string; discount_vnd?: number } | null
   is_demo: boolean
+  delivery_note: string
+  packing_ready: boolean
   lines: Array<{
     id: string
     product_name: string
@@ -56,6 +62,8 @@ interface Refund {
   completed_at: string | null
   customer_email: string
   doc_code: string
+  kind: 'COMPENSATION' | 'RETURN'
+  shipping_vnd: number
 }
 interface Movement {
   id: string
@@ -82,7 +90,8 @@ interface Recall {
   started_at: string
   closed_at: string | null
   summary: string
-  contacts: Array<{ order_code: string; customer_name: string | null; customer_phone: string | null; affected_qty: string; contact_status: string }>
+  affected_customer_count: number
+  contacts: Array<{ order_id: string; order_code: string; customer_name: string | null; customer_phone: string | null; affected_qty: string; returned_qty: string; stage: string; contact_status: string }>
 }
 interface Revenue {
   data: Array<{ bucket: string; gross: number; refunded: number; net: number }>
@@ -122,12 +131,20 @@ const TITLES: Record<Kind, string> = {
 const PAYMENT_STATUS: Record<string, string> = { UNPAID: 'Chưa thanh toán', PAID: 'Đã thanh toán' }
 const MOVEMENT_LABEL: Record<string, string> = { IN: 'Nhập kho', OUT: 'Xuất kho', ADJUST: 'Điều chỉnh' }
 const SEVERITY: Record<string, string> = { LOW: 'Thấp', MEDIUM: 'Trung bình', HIGH: 'Cao' }
+const CONTACT_STAGE: Record<string, string> = { PRE_SHIP: 'Chưa xuất kho', SHIPPING: 'Đang giao', DELIVERED: 'Đã giao', FAILED: 'Giao thất bại' }
 const CONTACT_STATUS: Record<string, string> = { PENDING: 'Chờ liên hệ', CONTACTED: 'Đã liên hệ', RESOLVED: 'Đã xử lý', REFUNDED: 'Đã hoàn tiền' }
 const REFUND_STATUS: Record<string, string> = {
   PENDING: 'Chờ duyệt',
   APPROVED: 'Đã duyệt, chờ chuyển tiền',
   COMPLETED: 'Đã chuyển tiền',
   REJECTED: 'Từ chối',
+}
+
+/** Sums quantities per unit: different units must never be added into one total. */
+function unitTotals(lines: Array<{ quantity: string; unit: string }>): string {
+  const sums = new Map<string, number>()
+  for (const l of lines) sums.set(l.unit, (sums.get(l.unit) ?? 0) + Number(l.quantity))
+  return [...sums].map(([unit, q]) => `${qty(q)} ${unit}`).join(' · ')
 }
 
 /** Address snapshot is frozen at checkout, so the document shows what the customer actually entered. */
@@ -140,7 +157,7 @@ export default async function DocumentPage({
   searchParams,
 }: {
   params: Promise<{ kind: string; id: string }>
-  searchParams: Promise<{ from?: string; to?: string }>
+  searchParams: Promise<{ from?: string; to?: string; group_by?: string }>
 }) {
   const { kind, id } = await params
   const sp = await searchParams
@@ -178,23 +195,22 @@ export default async function DocumentPage({
     const o = await serverFetch<Order>(`/admin/orders/${id}`, cookie)
     if (!o) notFound()
     const addr = o.address_snapshot
-    const split = discountSplit(o)
     const amountRows = (
       <>
         <div className="row">
           <span>Tiền hàng (giá gốc)</span>
-          <span>{vnd(o.subtotal_vnd)}</span>
+          <span>{vnd(o.gross_subtotal_vnd)}</span>
         </div>
-        {split.lot_vnd > 0 && (
+        {o.batch_discount_vnd > 0 && (
           <div className="row">
             <span>Giảm giá theo lô</span>
-            <span>−{vnd(split.lot_vnd)}</span>
+            <span>−{vnd(o.batch_discount_vnd)}</span>
           </div>
         )}
-        {split.voucher_vnd > 0 && (
+        {o.discount_vnd > 0 && (
           <div className="row">
             <span>Voucher {o.promotion_snapshot?.code ?? ''}</span>
-            <span>−{vnd(split.voucher_vnd)}</span>
+            <span>−{vnd(o.discount_vnd)}</span>
           </div>
         )}
         <div className="row">
@@ -274,7 +290,7 @@ export default async function DocumentPage({
                   ['Điện thoại', addr.phone ?? o.customer_phone ?? ''],
                   ['Địa chỉ', addressLine(addr)],
                   ['Người giao', o.shipment?.courier_name ?? ''],
-                  ['Ghi chú giao', o.note],
+                  ['Ghi chú giao', o.delivery_note],
                 ]}
               />
             </DocSection>
@@ -284,7 +300,9 @@ export default async function DocumentPage({
             <DocSection title="Thu tiền khi nhận (COD)">
               <DocFields
                 rows={[
-                  ['Số tiền phải thu', cod > 0 ? vnd(cod) : 'Đã thanh toán trước — không thu tiền'],
+                  ['Số tiền phải thu', o.payment_method === 'BANK_TRANSFER' && o.payment_status === 'UNPAID'
+                    ? 'CHƯA THANH TOÁN — không giao hàng'
+                    : cod > 0 ? vnd(cod) : 'Không thu tiền — đã thanh toán đủ'],
                   ['Tổng giá trị đơn', vnd(o.total_vnd)],
                   ['Trạng thái thanh toán', PAYMENT_STATUS[o.payment_status] ?? o.payment_status],
                 ]}
@@ -296,23 +314,31 @@ export default async function DocumentPage({
     }
 
     if (k === 'dong-goi') {
+      if (!o.packing_ready) {
+        return frame({
+          ...codes,
+          bars: codes.bars,
+          children: <Alert tone="warning">Đơn chưa đủ điều kiện đóng gói (thiếu lô hợp lệ hoặc đơn đã hủy). Không in phiếu đóng gói.</Alert>,
+        })
+      }
       return frame({
         ...codes,
-        subtitle: `${o.lines.length} dòng hàng · ${o.lines.reduce((s, l) => s + Number(l.quantity), 0).toString()} đơn vị`,
+        subtitle: `${o.lines.length} dòng hàng · ${unitTotals(o.lines)}`,
         signoffs: [{ label: 'Người đóng gói' }, { label: 'Người kiểm hàng' }],
         bars: codes.bars,
         children: (
           <>
             <DocSection title="Danh sách đóng gói" note="Đã đủ = đã cho vào kiện">
               <DocTable
-                head={['Sản phẩm', 'SL cần', 'Lô lấy hàng', 'HSD lô', 'Đã đủ']}
-                rows={o.lines.map((l, i) => [
-                  `${i + 1}. ${l.product_name}`,
-                  `${qty(l.quantity)} ${l.unit}`,
-                  (l.allocations ?? []).map((a) => a.batch_code).join(', ') || 'Chưa phân bổ',
-                  (l.allocations ?? []).map((a) => dateVN(a.expiry_date)).join(', '),
+                head={['Sản phẩm', 'Lô lấy hàng', 'Kho', 'SL lấy', 'HSD lô', 'Đã đủ']}
+                rows={o.lines.flatMap((l, i) => (l.allocations ?? []).map((a, j) => [
+                  j === 0 ? `${i + 1}. ${l.product_name}` : '',
+                  a.batch_code,
+                  a.warehouse_name,
+                  `${qty(a.reserved_qty)} ${l.unit}`,
+                  dateVN(a.expiry_date),
                   '☐',
-                ])}
+                ]))}
               />
             </DocSection>
             <DocSection title="Kiểm tra trước khi niêm phong">
@@ -378,6 +404,8 @@ export default async function DocumentPage({
                 ['Khách hàng', r.customer_email],
                 ['Đơn hàng', r.order_code],
                 ['Số tiền hoàn', vnd(r.amount_vnd)],
+                ['Loại', r.kind === 'RETURN' ? 'Trả hàng' : 'Bồi thường'],
+                ['Gồm phí vận chuyển', r.shipping_vnd > 0 ? vnd(r.shipping_vnd) : 'Không'],
                 ['Lý do', r.reason],
                 ['Trạng thái', REFUND_STATUS[r.status] ?? r.status],
                 ['Thời điểm chuyển tiền', r.completed_at ? dateTimeVN(r.completed_at) : 'Chưa chuyển'],
@@ -464,20 +492,24 @@ export default async function DocumentPage({
                 ['Bắt đầu', dateTimeVN(r.started_at)],
                 ['Kết thúc', r.closed_at ? dateTimeVN(r.closed_at) : 'Đang xử lý'],
                 ['Tổng lượng ảnh hưởng', qty(affected)],
+                ['Số đơn bị ảnh hưởng', String(new Set(r.contacts.map((c) => c.order_id)).size)],
+                ['Số khách bị ảnh hưởng (không trùng)', String(r.affected_customer_count)],
                 ['Kết luận', r.summary],
               ]}
             />
           </DocSection>
-          <DocSection title={`Khách đã nhận lô (${r.contacts.length})`}>
+          <DocSection title={`Đơn bị ảnh hưởng (${r.contacts.length})`}>
             {r.contacts.length === 0 ? (
-              <p className="text-[11.5px] text-ink-500">Chưa có khách nào nhận lô này.</p>
+              <p className="text-[11.5px] text-ink-500">Chưa có đơn nào bị ảnh hưởng.</p>
             ) : (
               <DocTable
-                head={['Đơn', 'Khách hàng', 'Số lượng', 'Xử lý']}
+                head={['Đơn', 'Khách hàng', 'Giai đoạn', 'Số lượng', 'Đã trả lại', 'Xử lý']}
                 rows={r.contacts.map((c) => [
                   c.order_code,
                   c.customer_name ?? '—',
+                  CONTACT_STAGE[c.stage] ?? c.stage,
                   qty(c.affected_qty),
+                  qty(c.returned_qty),
                   CONTACT_STATUS[c.contact_status] ?? c.contact_status,
                 ])}
               />
@@ -493,6 +525,7 @@ export default async function DocumentPage({
     const qs = new URLSearchParams()
     if (sp.from) qs.set('from', sp.from)
     if (sp.to) qs.set('to', sp.to)
+    if (sp.group_by) qs.set('group_by', sp.group_by)
     const rev = await serverFetch<Revenue>(`/admin/reports/revenue?${qs}`, cookie)
     if (!rev) notFound()
     return frame({
@@ -528,9 +561,11 @@ export default async function DocumentPage({
 
   const inv = await serverFetch<Inv[]>('/admin/inventory', cookie)
   const rows = inv ?? []
-  const totalAvailable = rows.reduce((s, i) => s + Number(i.available_qty), 0)
+  const availableTotal = unitTotals(rows.map((i) => ({ quantity: i.available_qty, unit: i.unit })))
+  // Report code is a Vietnam business date, not the server's UTC date.
+  const vnToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(new Date())
   return frame({
-    code: `BC-TK-${new Date().toISOString().slice(0, 10)}`,
+    code: `BC-TK-${vnToday}`,
     subtitle: `${rows.length} dòng tồn kho đang bán`,
     bars: back('/admin/bao-cao', 'Báo cáo'),
     signoffs: [{ label: 'Thủ kho' }, { label: 'Quản lý cửa hàng' }],
@@ -540,7 +575,7 @@ export default async function DocumentPage({
           <DocFields
             rows={[
               ['Số dòng tồn', String(rows.length)],
-              ['Tổng lượng khả dụng', qty(totalAvailable)],
+              ['Tổng lượng khả dụng', availableTotal],
             ]}
           />
         </DocSection>
@@ -551,9 +586,9 @@ export default async function DocumentPage({
               `${i.batch_code} — ${i.product_name}`,
               i.warehouse_name,
               dateVN(i.expiry_date),
-              qty(i.on_hand_qty),
-              qty(i.reserved_qty),
-              qty(i.available_qty),
+              `${qty(i.on_hand_qty)} ${i.unit}`,
+              `${qty(i.reserved_qty)} ${i.unit}`,
+              `${qty(i.available_qty)} ${i.unit}`,
             ])}
           />
         </DocSection>

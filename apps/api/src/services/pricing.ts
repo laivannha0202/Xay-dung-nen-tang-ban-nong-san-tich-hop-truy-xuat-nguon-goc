@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { q, tx, txq, type Tx } from '../db.js'
 import { AppError, errors } from '../lib/errors.js'
-import { SELLABLE_SQL, quantityAllowed, roundQty, roundVnd } from './invariants.js'
+import { afterMarkdownVnd, lineAmountVnd } from '@agrimarket/core'
+import { MAX_ORDER_VND, SELLABLE_SQL, quantityAllowed, roundQty } from './invariants.js'
 import {
   discountFor,
   promotionByCode,
@@ -23,6 +24,8 @@ export interface PlannedAllocation {
   expiry_date: string
   qty: number
   unit_price_vnd: number
+  /** Qty × unit price before the batch markdown. */
+  gross_vnd: number
   discount_vnd: number
   discount_percent: number
 }
@@ -40,6 +43,11 @@ export interface PlannedLine {
 
 export interface Quote {
   lines: PlannedLine[]
+  /** Goods before any batch markdown. */
+  gross_subtotal_vnd: number
+  /** Sum of per-batch markdowns. `subtotal_vnd = gross_subtotal_vnd - batch_discount_vnd`. */
+  batch_discount_vnd: number
+  /** Goods after batch markdown, before the voucher. Voucher eligibility is judged on this. */
   subtotal_vnd: number
   promotion_discount_vnd: number
   ship_fee_vnd: number
@@ -166,8 +174,8 @@ export async function buildQuote(
       if (remaining <= 0) break
       const take = Math.min(remaining, s.available)
       if (take <= 0) continue
-      const gross = roundVnd(take * p.base_price_vnd)
-      const net = roundVnd((gross * (100 - s.discount_percent)) / 100)
+      const gross = lineAmountVnd(take, p.base_price_vnd)
+      const net = afterMarkdownVnd(gross, s.discount_percent)
       allocations.push({
         warehouse_id: s.warehouse_id,
         batch_id: s.batch_id,
@@ -175,6 +183,7 @@ export async function buildQuote(
         expiry_date: s.expiry_date,
         qty: take,
         unit_price_vnd: p.base_price_vnd,
+        gross_vnd: gross,
         discount_vnd: gross - net,
         discount_percent: s.discount_percent,
       })
@@ -192,7 +201,7 @@ export async function buildQuote(
       unit: p.unit,
       quantity: roundQty(quantity),
       unit_price_vnd: p.base_price_vnd,
-      total_vnd: allocations.reduce((s, a) => s + (roundVnd(a.qty * a.unit_price_vnd) - a.discount_vnd), 0),
+      total_vnd: allocations.reduce((s, a) => s + (a.gross_vnd - a.discount_vnd), 0),
       allocations,
     })
   }
@@ -202,6 +211,7 @@ export async function buildQuote(
   if (shortages.length > 0) throw errors.outOfStock(shortages)
 
   const subtotal = lines.reduce((s, l) => s + l.total_vnd, 0)
+  const grossSubtotal = lines.reduce((s, l) => s + l.allocations.reduce((g, a) => g + a.gross_vnd, 0), 0)
 
   let promotionDiscount = 0
   let promotion: Quote['promotion'] = null
@@ -222,12 +232,19 @@ export async function buildQuote(
 
   const shipFee = shipFeeFor(subtotal)
   const total = Math.max(0, subtotal - promotionDiscount) + shipFee
+  // int columns are the ceiling: refuse to quote what the order row could not store.
+  // Gross bounds every line and allocation amount, which can exceed the discounted total.
+  if (Math.max(total, grossSubtotal) > MAX_ORDER_VND) {
+    throw errors.invalid(`Giá trị đơn hàng vượt ${MAX_ORDER_VND.toLocaleString('vi-VN')}₫. Vui lòng chia thành nhiều đơn.`)
+  }
   // The version changes whenever any money-bearing input changes — including which voucher
   // was applied, so swapping a voucher of equal value still forces a confirm against it.
   const version = quoteVersion({ lines, subtotal, promotionDiscount, shipFee, total, promotionId: promotion?.id ?? null })
 
   return {
     lines,
+    gross_subtotal_vnd: grossSubtotal,
+    batch_discount_vnd: grossSubtotal - subtotal,
     subtotal_vnd: subtotal,
     promotion_discount_vnd: promotionDiscount,
     ship_fee_vnd: shipFee,

@@ -7,6 +7,7 @@ import {
   mergeGuestLines,
   parseGuestLines,
   parseMergeRecord,
+  setGuestLineQuantity,
   unsentLines,
   type Cart,
   type GuestLine,
@@ -249,7 +250,10 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   const setQty = useCallback(
     async (productId: string, quantity: number) => {
       if (!id) {
-        await persistGuest(guest.map((item) => (item.product_id === productId ? { ...item, quantity } : item)).filter((item) => item.quantity > 0))
+        const line = guest.find((item) => item.product_id === productId)
+        const next = line ? setGuestLineQuantity(guest, line, quantity) : null
+        if (!next) throw new Error('Số lượng không hợp lệ hoặc đã hết hàng trong giỏ.')
+        await persistGuest(next)
         return
       }
       epoch.current++
@@ -268,10 +272,15 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   const add = useCallback(
     async (product: Product, amount: number) => {
       const current = (id ? cart : guestCart(guest))?.items.find((i) => i.product_id === product.id)
-      const quantity = Math.min((current?.quantity ?? 0) + amount, product.available)
-      if (id || current) return setQty(product.id, quantity)
+      if (id) return setQty(product.id, Math.min((current?.quantity ?? 0) + amount, product.available))
       const { sku, name, slug, unit, base_price_vnd, image, available } = product
-      await persistGuest([...guest, { product_id: product.id, quantity, sku, name, slug, unit, base_price_vnd, image, available }])
+      const next = setGuestLineQuantity(
+        guest,
+        { product_id: product.id, quantity: 0, sku, name, slug, unit, base_price_vnd, image, available },
+        (current?.quantity ?? 0) + amount,
+      )
+      if (!next) throw new Error('Số lượng không hợp lệ hoặc đã hết hàng trong giỏ.')
+      await persistGuest(next)
     },
     [cart, guest, id, persistGuest, setQty],
   )
@@ -302,7 +311,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     if (id) void editMerge(id, (r) => ({ ...r, rejected: [] })).then((merge) => patch(id, { merge }))
   }, [id, patch])
 
-  const count = useMemo(() => cart?.items.reduce((sum, item) => sum + item.quantity, 0) ?? 0, [cart])
+  const count = useMemo(() => cart?.items.length ?? 0, [cart])
 
   const value = useMemo<CartCtx>(
     () => ({

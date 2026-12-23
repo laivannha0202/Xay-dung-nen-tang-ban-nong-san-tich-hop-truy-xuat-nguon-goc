@@ -137,7 +137,8 @@ describe('TC01/02/03/04 provenance gate', () => {
     expect(trace.season.code).toMatch(/^SS-/)
     expect(trace.supplier.name).toBeTruthy()
     expect(trace.lab_tests[0].metrics.length).toBeGreaterThan(0)
-    expect(trace.alert).toBeNull()
+    // Seeded sample lots are flagged is_demo, so the public page carries the DEMO notice.
+    expect(trace.alert.level).toBe('DEMO')
     // No contact PII anywhere in the public payload.
     expect(JSON.stringify(trace)).not.toMatch(/@|0901/)
 

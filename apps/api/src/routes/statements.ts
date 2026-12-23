@@ -27,7 +27,11 @@ async function match(c: Tx, e: Entry, actor: string): Promise<Match> {
     const [refund] = await txq(c, 'SELECT * FROM refund_requests WHERE id=$1 FOR UPDATE', [e.target])
     if (!refund || refund.amount_vnd !== e.amount_vnd) return review('Số tiền hoàn không khớp.', order.id, e.target)
     if (Date.parse(e.occurred_at) < new Date(refund.created_at).getTime()) return review('Giao dịch trước ngày tạo yêu cầu hoàn.', order.id, e.target)
-    if (refund.status === 'COMPLETED' && refund.reference === e.reference) return {status:'MATCHED',detail:'Đã ghi nhận giao dịch hoàn này.',order_id:order.id,refund_id:e.target}
+    if (refund.status === 'COMPLETED' && refund.reference === e.reference) {
+      // The statement carries the real settlement time; the manual entry only knew when it was typed in.
+      await txq(c, 'UPDATE refund_requests SET completed_at=$2 WHERE id=$1', [e.target, e.occurred_at])
+      return {status:'MATCHED',detail:'Đã ghi nhận giao dịch hoàn này.',order_id:order.id,refund_id:e.target}
+    }
     if (refund.status !== 'APPROVED') return review('Yêu cầu hoàn chưa được duyệt hoặc đã xử lý.', order.id, e.target)
     if ((await txq(c, 'SELECT id FROM refund_requests WHERE reference=$1 UNION ALL SELECT id FROM late_bank_transfers WHERE refund_reference=$1', [e.reference])).length) return review('Tham chiếu hoàn tiền đã được sử dụng.',order.id,e.target)
     const totals = await refundTotals(c, order.id)
@@ -41,13 +45,18 @@ async function match(c: Tx, e: Entry, actor: string): Promise<Match> {
   }
   const [order] = await txq(c,'SELECT * FROM orders WHERE code=$1 FOR UPDATE',[e.target])
   if (!order) return review('Không tìm thấy mã đơn.')
+  if (order.total_vnd===0) return review('Đơn không có khoản phải thu, khoản chuyển này cần kiểm tra.',order.id)
   if (order.payment_method!==e.kind || order.total_vnd!==e.amount_vnd) return review('Hình thức hoặc số tiền không khớp.',order.id)
   if (Date.parse(e.occurred_at)<new Date(order.placed_at).getTime()) return review('Giao dịch trước ngày đặt đơn.',order.id)
   const [paid] = await txq(c,"SELECT * FROM payments WHERE order_id=$1 AND status='PAID'",[order.id])
   if (paid) {
-    if (paid.reference===e.reference && paid.amount_vnd===e.amount_vnd) return {status:'MATCHED',detail:'Khớp khoản thu đã ghi nhận.',order_id:order.id}
+    if (paid.reference===e.reference && paid.amount_vnd===e.amount_vnd) {
+      await txq(c, 'UPDATE payments SET paid_at=$2 WHERE id=$1', [paid.id, e.occurred_at])
+      return {status:'MATCHED',detail:'Khớp khoản thu đã ghi nhận.',order_id:order.id}
+    }
     return review('Đơn đã có khoản thu khác, cần kiểm tra thu trùng.',order.id)
   }
+  if (order.status==='CANCELLED' && e.kind==='BANK_TRANSFER') return review('Đơn đã hủy nhưng tiền đã về: ghi nhận khoản chuyển tại trang đơn để hoàn cho khách.',order.id)
   if (order.payment_status!=='UNPAID' || ['CANCELLED','DELIVERY_FAILED'].includes(order.status)) return review('Đơn không đủ điều kiện xác nhận thu tiền.',order.id)
   if (e.kind==='COD' && !['DELIVERED','COMPLETED'].includes(order.status)) return review('COD chưa giao thành công.',order.id)
   if ((await txq(c,"SELECT id FROM payments WHERE status='PAID' AND reference=$1 UNION ALL SELECT id FROM late_bank_transfers WHERE reference=$1",[e.reference])).length) return review('Tham chiếu thu tiền đã được sử dụng.',order.id)

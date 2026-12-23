@@ -3,6 +3,10 @@ import { readFile } from 'node:fs/promises'
 import { pool, q, tx } from '../db.js'
 import { hashPassword } from '../lib/password.js'
 import { config } from '../config.js'
+import { todayVN } from '../services/invariants.js'
+import { main as seedDemoCatalog } from './seed-demo-catalog.js'
+import { main as seedDemoV71 } from './seed-demo-v71.js'
+import { main as seedDemoOrders } from './seed-demo-orders.js'
 
 /**
  * Wipes and re-seeds this database. Refuses to run unless NODE_ENV is test/demo:
@@ -18,9 +22,8 @@ function assertSeedable() {
   )
 }
 
-const day = 86400000
-const today = new Date()
-const iso = (offsetDays: number) => new Date(today.getTime() + offsetDays * day).toISOString().slice(0, 10)
+// Calendar dates in Asia/Ho_Chi_Minh, the business zone the API reports against.
+const iso = (offsetDays: number) => todayVN(offsetDays)
 
 async function truncate() {
   const tables = [
@@ -219,7 +222,7 @@ async function main() {
   const [season1] = await q<{ id: string }>(
     `INSERT INTO crop_seasons (farm_id, product_id, code, variety, area_ha, sown_at, expected_harvest_at, status)
      VALUES ($1,$2,'SS-2026-0001','Cà chua cherry Nova',1.2,$3,$4,'HARVESTED') RETURNING id`,
-    [farm1!.id, products['ca-chua-bien'], iso(-120), iso(-20)],
+    [farm1!.id, products['ca-chua-bien'], iso(-120), iso(-1)],
   )
   await q(
     `INSERT INTO cultivation_logs (season_id, activity, activity_at, performer, materials, pesticide_name, isolation_days, note) VALUES
@@ -228,45 +231,52 @@ async function main() {
        ($1,'FERTILIZING',$4,'Nguyễn Hữu Thắng','NPK 16-16-8',NULL,NULL,'Bón thúc đợt 1'),
        ($1,'PESTICIDE',$5,'Nguyễn Hữu Thắng','Chế phẩm sinh học BT','Bacillus thuringiensis',7,'Phun phòng sâu khoang'),
        ($1,'IRRIGATION',$6,'Hệ thống tưới','Nhỏ giọt',NULL,NULL,'Tưới 2 lần/ngày'),
-       ($1,'HARVEST',$7,'Tổ thu hoạch','Thu hoạch tay',NULL,NULL,'Thu hoạch đợt 3')`,
-    [season1!.id, iso(-118), iso(-115), iso(-80), iso(-40), iso(-35), iso(-22)],
+       ($1,'HARVEST',$7,'Tổ thu hoạch','Thu hoạch tay',NULL,NULL,'Thu hoạch đợt 1'),
+       ($1,'HARVEST',$8,'Tổ thu hoạch','Thu hoạch tay',NULL,NULL,'Thu hoạch đợt 2'),
+       ($1,'HARVEST',$9,'Tổ thu hoạch','Thu hoạch tay',NULL,NULL,'Thu hoạch đợt 3'),
+       ($1,'HARVEST',$10,'Tổ thu hoạch','Thu hoạch tay',NULL,NULL,'Thu hoạch đợt 4')`,
+    // One harvest entry for each day a lot of this season was picked (-13, -5, -2, -1).
+    [season1!.id, iso(-118), iso(-115), iso(-80), iso(-60), iso(-35), iso(-13), iso(-5), iso(-2), iso(-1)],
   )
 
   // Season 2: xoài — no pesticide log.
   const [season2] = await q<{ id: string }>(
     `INSERT INTO crop_seasons (farm_id, product_id, code, variety, area_ha, sown_at, expected_harvest_at, status)
      VALUES ($1,$2,'SS-2026-0002','Xoài cát Hòa Lộc',3,$3,$4,'HARVESTED') RETURNING id`,
-    [farm2!.id, products['xoai-cat-hoa-loc'], iso(-200), iso(-16)],
+    [farm2!.id, products['xoai-cat-hoa-loc'], iso(-200), iso(-2)],
   )
   await q(
     `INSERT INTO cultivation_logs (season_id, activity, activity_at, performer, materials, note) VALUES
        ($1,'PRUNING',$2,'Trần Quốc Dũng','Cắt tỉa cành','Tạo tán'),
        ($1,'FERTILIZING',$3,'Trần Quốc Dũng','Phân hữu cơ','Bón quanh gốc'),
        ($1,'HARVEST',$4,'Trần Quốc Dũng','Thu hoạch tay','Chọn quả chín 80%')`,
-    [season2!.id, iso(-160), iso(-90), iso(-18)],
+    [season2!.id, iso(-160), iso(-90), iso(-2)],
   )
 
+  // Harvest and pack on the same day (packOff, days from today); expiry = pack + the product's shelf life.
   const mkBatch = async (
-    seasonId: string, productId: string, code: string, harvest: string, expiry: string, qty: number,
+    seasonId: string, slug: string, code: string, packOff: number, qty: number,
     opts: { quality?: 'PENDING' | 'PASS' | 'FAIL'; publication?: 'DRAFT' | 'PUBLISHED'; safety?: 'NORMAL' | 'HOLD' | 'RECALLED' } = {},
   ) => {
+    const shelf = productDefs.find((p) => p.slug === slug)!.shelf
     const [b] = await q<{ id: string }>(
       `INSERT INTO batches (season_id, product_id, code, harvest_date, pack_date, expiry_date, harvested_qty,
-                            storage_condition, quality_status, publication_status, safety_status, published_at, published_by)
+                            storage_condition, quality_status, publication_status, safety_status, published_at, published_by, is_demo)
        VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,
                CASE WHEN $9='PUBLISHED' THEN now() ELSE NULL END,
-               CASE WHEN $9='PUBLISHED' THEN $11::uuid ELSE NULL END) RETURNING id`,
-      [seasonId, productId, code, harvest, expiry, qty, 'Bảo quản mát 8–12°C',
+               CASE WHEN $9='PUBLISHED' THEN $11::uuid ELSE NULL END, true) RETURNING id`,
+      [seasonId, products[slug], code, iso(packOff), iso(packOff + shelf), qty, 'Bảo quản mát 8–12°C',
        opts.quality ?? 'PASS', opts.publication ?? 'PUBLISHED', opts.safety ?? 'NORMAL', admin!.id],
     )
     return b!.id
   }
 
-  const addTest = async (batchId: string, result: 'PASS' | 'FAIL', metrics: { metric: string; value: string; unit: string; limit: string; result: 'PASS' | 'FAIL' }[]) => {
+  // Sampled on the pack day, resulted the next day but never after today.
+  const addTest = async (batchId: string, result: 'PASS' | 'FAIL', metrics: { metric: string; value: string; unit: string; limit: string; result: 'PASS' | 'FAIL' }[], packOff: number) => {
     const [t] = await q<{ id: string }>(
-      `INSERT INTO lab_tests (batch_id, laboratory, sampled_at, resulted_at, overall_result, is_effective, confirmed_by, confirmed_at)
-       VALUES ($1,'Trung tâm Kỹ thuật 2 – Chi cục BVTV',$2,$3,$4,true,$5,now()) RETURNING id`,
-      [batchId, iso(-15), iso(-12), result, admin!.id],
+      `INSERT INTO lab_tests (batch_id, laboratory, sampled_at, resulted_at, overall_result, is_effective, confirmed_by, confirmed_at, is_demo)
+       VALUES ($1,'Trung tâm Kỹ thuật 2 – Chi cục BVTV',$2,$3,$4,true,$5,now(),true) RETURNING id`,
+      [batchId, iso(packOff), iso(Math.min(packOff + 1, 0)), result, admin!.id],
     )
     for (const m of metrics) {
       await q(
@@ -285,19 +295,19 @@ async function main() {
   ]
 
   // Batches for cà chua: A (500 kg, expires +8d), B (300 kg, expires +20d), C fail, D expired.
-  const bA = await mkBatch(season1!.id, products['ca-chua-bien'], 'LO-2026-0001', iso(-8), iso(8), 500)
-  await addTest(bA, 'PASS', defaultMetrics())
-  const bB = await mkBatch(season1!.id, products['ca-chua-bien'], 'LO-2026-0002', iso(-2), iso(20), 300)
-  await addTest(bB, 'PASS', defaultMetrics())
-  const bFail = await mkBatch(season1!.id, products['ca-chua-bien'], 'LO-2026-0003', iso(-5), iso(15), 120,
+  const bA = await mkBatch(season1!.id, 'ca-chua-bien', 'LO-2026-0001', -2, 500)
+  await addTest(bA, 'PASS', defaultMetrics(), -2)
+  const bB = await mkBatch(season1!.id, 'ca-chua-bien', 'LO-2026-0002', -1, 300)
+  await addTest(bB, 'PASS', defaultMetrics(), -1)
+  const bFail = await mkBatch(season1!.id, 'ca-chua-bien', 'LO-2026-0003', -5, 120,
     { quality: 'FAIL', publication: 'DRAFT', safety: 'HOLD' })
-  await addTest(bFail, 'FAIL', defaultMetrics(true))
-  const bExpired = await mkBatch(season1!.id, products['ca-chua-bien'], 'LO-2026-0004', iso(-40), iso(-3), 80,
+  await addTest(bFail, 'FAIL', defaultMetrics(true), -5)
+  const bExpired = await mkBatch(season1!.id, 'ca-chua-bien', 'LO-2026-0004', -13, 80,
     { publication: 'PUBLISHED', safety: 'NORMAL' })
-  await addTest(bExpired, 'PASS', defaultMetrics())
+  await addTest(bExpired, 'PASS', defaultMetrics(), -13)
 
-  const bXoai = await mkBatch(season2!.id, products['xoai-cat-hoa-loc'], 'LO-2026-0005', iso(-18), iso(12), 400)
-  await addTest(bXoai, 'PASS', defaultMetrics())
+  const bXoai = await mkBatch(season2!.id, 'xoai-cat-hoa-loc', 'LO-2026-0005', -2, 400)
+  await addTest(bXoai, 'PASS', defaultMetrics(), -2)
 
   // Single-season products: the catalog needs enough shelf density to look real, so each of
   // these gets a season, a short log trail, one published batch and one lab test.
@@ -305,6 +315,13 @@ async function main() {
     ['cam-sanh', 'nhan-long-hung-yen', 'chuoi-gia-nam', 'dua-hau-kim-long',
       'du-du-ruot-do', 'bi-do-hokkai', 'xa-lach-romaine', 'gao-nep-cai-hoa-vang'].map((s) => [s, true]),
   )
+  // Pack/harvest day for each single-season lot (days from today). Expiry = pack + shelf life, so every
+  // lot stays sellable; each season is sown at -90 and fertilised at -70, both before harvest.
+  const PACK_AGE: Record<string, number> = {
+    'rau-muong': -1, 'buoi-da-xanh': -4, 'gao-st25': -60, 'mat-ong-rung': -30,
+    'cam-sanh': -4, 'nhan-long-hung-yen': -3, 'chuoi-gia-nam': -2, 'dua-hau-kim-long': -3,
+    'du-du-ruot-do': -2, 'bi-do-hokkai': -20, 'xa-lach-romaine': -1, 'gao-nep-cai-hoa-vang': -50,
+  }
   const otherBatches: Record<string, string> = {}
   for (const slug of ['rau-muong', 'buoi-da-xanh', 'gao-st25', 'mat-ong-rung', ...Object.keys(HY_PRODUCTS)]) {
     const def = productDefs.find((p) => p.slug === slug)!
@@ -313,20 +330,20 @@ async function main() {
       `INSERT INTO crop_seasons (farm_id, product_id, code, variety, area_ha, sown_at, expected_harvest_at, status)
        VALUES ($1,$2,$3,'',$4,$5,$6,'HARVESTED') RETURNING id`,
       [SLUG_FARM[slug] ?? (HY_PRODUCTS[slug] ? farm3!.id : farm1!.id), products[slug],
-       `SS-2026-${String(3 + n).padStart(4, '0')}`, 1, iso(-90), iso(-10)],
+       `SS-2026-${String(3 + n).padStart(4, '0')}`, 1, iso(-90), iso(PACK_AGE[slug]!)],
     )
     await q(
       `INSERT INTO cultivation_logs (season_id, activity, activity_at, performer, materials, note) VALUES
          ($1,'SOWING',$2,'Tổ kỹ thuật','Hạt/cây giống','Xuống giống theo lịch vụ'),
          ($1,'FERTILIZING',$3,'Tổ kỹ thuật','Phân hữu cơ vi sinh','Bón thúc'),
          ($1,'HARVEST',$4,'Tổ thu hoạch','Thu hoạch tay','Chọn lô đạt tiêu chuẩn bán')`,
-      [s!.id, iso(-88), iso(-60), iso(-11)],
+      [s!.id, iso(-90), iso(-70), iso(PACK_AGE[slug]!)],
     )
     const bid = await mkBatch(
-      s!.id, products[slug], `LO-2026-${String(6 + n).padStart(4, '0')}`,
-      iso(-10), iso(Math.min(def.shelf, 300)), def.price > 100000 ? 200 : 150,
+      s!.id, slug, `LO-2026-${String(6 + n).padStart(4, '0')}`, PACK_AGE[slug]!,
+      def.price > 100000 ? 200 : 150,
     )
-    await addTest(bid, 'PASS', defaultMetrics())
+    await addTest(bid, 'PASS', defaultMetrics(), PACK_AGE[slug]!)
     otherBatches[slug] = bid
   }
 
@@ -347,11 +364,11 @@ async function main() {
     )
   }
   // FIFO ordering matters: A received before B.
-  await receive(bA, 500, iso(-8))
-  await receive(bB, 300, iso(-2))
-  await receive(bExpired, 80, iso(-40))
-  await receive(bXoai, 400, iso(-18))
-  for (const bid of Object.values(otherBatches)) await receive(bid, 150, iso(-10))
+  await receive(bA, 500, iso(-2))
+  await receive(bB, 300, iso(-1))
+  await receive(bExpired, 80, iso(-13))
+  await receive(bXoai, 400, iso(-2))
+  for (const [slug, bid] of Object.entries(otherBatches)) await receive(bid, 150, iso(PACK_AGE[slug]!))
 
   // QR for every published batch.
   const tokens: Record<string, string> = {}
@@ -404,15 +421,18 @@ async function main() {
     customerId: string, addr: typeof addr1, code: string, lines: Line[],
     opts: { status: string; paymentStatus: string; paid?: boolean; shipped?: boolean; deliveryDone?: boolean },
   ) => {
-    const subtotal = lines.reduce((s, l) => s + l.unitPrice * l.qty, 0)
-    const discount = lines.reduce((s, l) => s + l.discount, 0)
-    const ship = subtotal - discount >= 500000 ? 0 : 20000
-    const total = subtotal - discount + ship
+    // Money (migration 026): gross = list price; batch markdown lives on the allocations;
+    // subtotal = gross - batch markdown; base orders carry no voucher; ship rule uses the net subtotal.
+    const gross = lines.reduce((s, l) => s + l.unitPrice * l.qty, 0)
+    const batchDiscount = lines.reduce((s, l) => s + l.discount, 0)
+    const subtotal = gross - batchDiscount
+    const ship = subtotal >= 500000 ? 0 : 20000
+    const total = subtotal + ship
     const [order] = await q<{ id: string }>(
       `INSERT INTO orders (code, customer_id, status, payment_method, payment_status, address_snapshot,
-                           subtotal_vnd, discount_vnd, ship_fee_vnd, total_vnd, placed_at)
-       VALUES ($1,$2,$3,'COD',$4,$5,$6,$7,$8,$9,now()-interval '3 days') RETURNING id`,
-      [code, customerId, opts.status, opts.paymentStatus, snapshot(addr), subtotal, discount, ship, total],
+                           gross_subtotal_vnd, batch_discount_vnd, subtotal_vnd, discount_vnd, ship_fee_vnd, total_vnd, placed_at)
+       VALUES ($1,$2,$3,'COD',$4,$5,$6,$7,$8,0,$9,$10,now()-interval '1 day') RETURNING id`,
+      [code, customerId, opts.status, opts.paymentStatus, snapshot(addr), gross, batchDiscount, subtotal, ship, total],
     )
     for (const l of lines) {
       const p = productDefs.find((d) => d.slug === l.productSlug)!
@@ -441,7 +461,7 @@ async function main() {
     if (opts.paid) {
       await q(
         `INSERT INTO payments (order_id, method, amount_vnd, status, paid_at, reference, recorded_by)
-         VALUES ($1,'COD',$2,'PAID',now()-interval '2 days','PT-2026-0001',$3)`,
+         VALUES ($1,'COD',$2,'PAID',now()-interval '1 hour','PT-2026-0001',$3)`,
         [order!.id, total, admin!.id],
       )
     }
@@ -454,7 +474,7 @@ async function main() {
     { status: 'DELIVERED', paymentStatus: 'PAID', paid: true, shipped: true, deliveryDone: true },
   )
   await q(`INSERT INTO shipments (order_id, carrier, tracking_code, status, shipped_at, delivered_at)
-           VALUES ($1,'GHN','GHN-772831','DELIVERED',now()-interval '3 days',now()-interval '1 day')`, [delivered.id])
+           VALUES ($1,'GHN','GHN-772831','DELIVERED',now()-interval '20 hours',now()-interval '1 hour')`, [delivered.id])
   const deliveredLine = (await q<{ id: string }>(`SELECT id FROM order_lines WHERE order_id=$1`, [delivered.id]))[0]!
   await q(
     `INSERT INTO reviews (customer_id, order_line_id, product_id, rating, comment)
@@ -469,7 +489,7 @@ async function main() {
     { status: 'SHIPPING', paymentStatus: 'UNPAID', shipped: true },
   )
   await q(`INSERT INTO shipments (order_id, carrier, tracking_code, status, shipped_at)
-           VALUES ($1,'GHN','GHN-773902','SHIPPING',now()-interval '1 day')`, [shipping.id])
+           VALUES ($1,'GHN','GHN-773902','SHIPPING',now()-interval '20 hours')`, [shipping.id])
 
   await createOrder(
     c2!.id, addr2, 'AGM-2026-0003',
@@ -514,6 +534,10 @@ async function main() {
 export { main as seedDatabase }
 
 if (process.argv[1]?.endsWith('seed.ts')) {
+  // The full storefront: base data, then the demo catalogue, the v7.1 departments and the demo orders.
   await main()
+  await seedDemoCatalog()
+  await seedDemoV71()
+  await seedDemoOrders()
   await pool.end()
 }

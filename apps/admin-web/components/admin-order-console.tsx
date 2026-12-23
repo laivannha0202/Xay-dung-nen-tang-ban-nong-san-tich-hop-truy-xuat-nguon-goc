@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { api, ApiFailure } from '@/lib/api'
 
 interface Allocation {
@@ -15,6 +15,15 @@ interface Allocation {
 }
 
 interface BatchOption { id: string; code: string; product_id: string; available_qty: number }
+
+export interface RefundableReturn {
+  id: string
+  product_name: string
+  batch_code: string
+  quantity: string
+  refund_id: string | null
+  refundable_vnd: number
+}
 
 function useAction() {
   const [busy, setBusy] = useState(false)
@@ -156,34 +165,105 @@ export function ReallocateForm({ orderId, allocations, batches }: { orderId: str
   )
 }
 
-export function RefundForm({ orderId, maxAmount }: { orderId: string; maxAmount: number }) {
+/**
+ * Refund request. The idempotency key is generated once per distinct payload and reused on retry,
+ * so a network retry of the same submission cannot create a second refund.
+ */
+export function RefundForm({
+  orderId,
+  maxAmount,
+  returns,
+  shippingFee,
+  shippingRefundable,
+}: {
+  orderId: string
+  maxAmount: number
+  returns: RefundableReturn[]
+  shippingFee: number
+  shippingRefundable: boolean
+}) {
+  const returnable = returns.filter((r) => r.refund_id === null && r.refundable_vnd > 0)
   const [open, setOpen] = useState(false)
+  const [kind, setKind] = useState<'COMPENSATION' | 'RETURN'>('COMPENSATION')
+  const [returnId, setReturnId] = useState(returnable[0]?.id ?? '')
   const [amount, setAmount] = useState('')
+  const [includeShipping, setIncludeShipping] = useState(false)
   const [reason, setReason] = useState('')
+  const keyRef = useRef<{ sig: string; key: string } | null>(null)
   const a = useAction()
 
   if (!open) return <button type="button" className="btn-secondary" onClick={() => setOpen(true)}>Tạo yêu cầu hoàn tiền</button>
+
+  const selectedReturn = returnable.find((r) => r.id === returnId)
+  const isReturn = kind === 'RETURN'
+  const shippingIncluded = isReturn && includeShipping && shippingRefundable ? shippingFee : 0
+  const cap = isReturn ? Math.min((selectedReturn?.refundable_vnd ?? 0) + shippingIncluded, maxAmount) : maxAmount
 
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault()
-        void a.run(() =>
-          api('/admin/refunds', { method: 'POST', body: JSON.stringify({ order_id: orderId, amount_vnd: Number(amount), reason }) }),
-        )
+        const body: Record<string, unknown> = { order_id: orderId, kind, reason }
+        if (isReturn) {
+          body.return_id = returnId
+          if (includeShipping && shippingRefundable) body.include_shipping = true
+          if (amount !== '') body.amount_vnd = Number(amount)
+        } else {
+          body.amount_vnd = Number(amount)
+        }
+        const sig = JSON.stringify(body)
+        if (keyRef.current?.sig !== sig) keyRef.current = { sig, key: crypto.randomUUID() }
+        const request_key = keyRef.current.key
+        void a.run(() => api('/admin/refunds', { method: 'POST', body: JSON.stringify({ ...body, request_key }) }))
       }}
       className="grid gap-2 rounded-lg border border-ink-200 bg-ink-100 p-3 sm:grid-cols-2"
     >
       <div>
-        <label className="label" htmlFor="amt">Số tiền hoàn (tối đa {maxAmount.toLocaleString('vi-VN')}₫)</label>
-        <input id="amt" type="number" className="input" required min={1} max={maxAmount} value={amount} onChange={(e) => setAmount(e.target.value)} />
+        <label className="label" htmlFor="rkind">Loại hoàn tiền</label>
+        <select id="rkind" className="input" value={kind} onChange={(e) => setKind(e.target.value as 'COMPENSATION' | 'RETURN')}>
+          <option value="COMPENSATION">Bồi thường (số tiền tự nhập)</option>
+          <option value="RETURN" disabled={returnable.length === 0}>Trả hàng{returnable.length === 0 ? ' (chưa có phiếu trả)' : ''}</option>
+        </select>
       </div>
+      {isReturn && (
+        <div>
+          <label className="label" htmlFor="rret">Phiếu trả hàng</label>
+          <select id="rret" className="input" required value={returnId} onChange={(e) => setReturnId(e.target.value)}>
+            {returnable.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.product_name} · Lô {r.batch_code} · {Number(r.quantity)} · còn hoàn {r.refundable_vnd.toLocaleString('vi-VN')}₫
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       <div>
+        <label className="label" htmlFor="amt">
+          {isReturn ? 'Số tiền hoàn (để trống = toàn bộ phiếu)' : 'Số tiền hoàn'} (tối đa {cap.toLocaleString('vi-VN')}₫)
+        </label>
+        <input
+          id="amt"
+          type="number"
+          className="input"
+          required={!isReturn}
+          min={1}
+          max={cap}
+          value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+        />
+      </div>
+      {isReturn && shippingRefundable && (
+        <label className="flex items-center gap-2 text-sm sm:self-end">
+          <input type="checkbox" checked={includeShipping} onChange={(e) => setIncludeShipping(e.target.checked)} />
+          Hoàn cả phí vận chuyển (chỉ khi lỗi do cửa hàng)
+        </label>
+      )}
+      <div className="sm:col-span-2">
         <label className="label" htmlFor="rsn">Lý do</label>
         <input id="rsn" className="input" required minLength={3} value={reason} onChange={(e) => setReason(e.target.value)} />
       </div>
       <div className="sm:col-span-2 flex gap-2">
-        <button className="btn-primary" disabled={a.busy}>{a.busy ? 'Đang tạo…' : 'Tạo yêu cầu'}</button>
+        <button className="btn-primary" disabled={a.busy || (isReturn && returnable.length === 0)}>{a.busy ? 'Đang tạo…' : 'Tạo yêu cầu'}</button>
         <button type="button" className="btn-ghost" onClick={() => setOpen(false)}>Hủy</button>
       </div>
       {a.error && <p className="sm:col-span-2 text-sm text-rose-700">{a.error}</p>}

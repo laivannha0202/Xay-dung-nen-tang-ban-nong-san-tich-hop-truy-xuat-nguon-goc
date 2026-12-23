@@ -69,6 +69,16 @@ export async function buildApp() {
         trace_id: req.id,
       })
     }
+    if (err.code === '23505') {
+      const messages: Record<string, string> = {
+        purchase_orders_code_key: 'Mã đơn mua đã tồn tại.',
+        supplier_payments_reference_key: 'Mã tham chiếu thanh toán nhà cung cấp đã được ghi nhận.',
+      }
+      return reply.code(409).send({
+        error: { code: 'DUPLICATE', message: messages[constraint ?? ''] ?? 'Dữ liệu này đã tồn tại.' },
+        trace_id: req.id,
+      })
+    }
     if (err.validation) {
       return reply.code(422).send({
         error: { code: 'INVALID_DATA', message: 'Dữ liệu không hợp lệ.' },

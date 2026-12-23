@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ActivityIndicator, BackHandler, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import { ActivityIndicator, BackHandler, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { StatusBar } from 'expo-status-bar'
 import { SafeAreaProvider, initialWindowMetrics, useSafeAreaInsets } from 'react-native-safe-area-context'
 import Ionicons from '@expo/vector-icons/Ionicons'
@@ -15,6 +15,7 @@ import {
   type Tab,
 } from '@agrimarket/core'
 import { AuthProvider, useAuth } from './src/auth'
+import { DialogProvider } from './src/dialog'
 import { CartProvider, useCart } from './src/cart'
 import { refreshMemory } from './src/memory'
 import type { Nav } from './src/nav'
@@ -56,6 +57,47 @@ function Shell() {
   const exitRef = useRef(exitAsk)
   exitRef.current = exitAsk
 
+  // Web: every screen change is a history entry, so the browser's Back button steps through the app
+  // like the in-app "Quay lại". On web, pop() goes through history.back() so the two never drift apart.
+  const historyIdx = useRef(0)
+  const historyJson = useRef(JSON.stringify(HOME_STATE))
+  const fromHistory = useRef(false)
+  const replacing = useRef(false)
+  useEffect(() => {
+    if (Platform.OS !== 'web') return
+    window.history.replaceState({ i: 0 }, '')
+    const onPop = (e: PopStateEvent) => {
+      const i = (e.state?.i as number | undefined) ?? 0
+      const back = i < historyIdx.current
+      historyIdx.current = i
+      if (!back) return
+      const next = backRoute(stateRef.current)
+      if (!next) return
+      fromHistory.current = true
+      setNavState(next)
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+  useEffect(() => {
+    if (Platform.OS !== 'web') return
+    const json = JSON.stringify(navState)
+    const replace = replacing.current
+    replacing.current = false
+    if (json === historyJson.current) return
+    historyJson.current = json
+    if (fromHistory.current) {
+      fromHistory.current = false
+      return
+    }
+    if (replace) {
+      window.history.replaceState({ i: historyIdx.current }, '')
+      return
+    }
+    historyIdx.current += 1
+    window.history.pushState({ i: historyIdx.current }, '')
+  }, [navState])
+
   const { tab, stack } = navState
   const top = stack[stack.length - 1]
 
@@ -67,12 +109,17 @@ function Shell() {
         if (r.name === 'saved') void refreshMemory()
         setNavState((s) => pushRoute(s, r))
       },
-      replace: (r) => setNavState((s) => replaceTop(s, r)),
+      replace: (r) => {
+        replacing.current = true
+        setNavState((s) => replaceTop(s, r))
+      },
       pop: () => {
         const next = backRoute(stateRef.current)
-        if (next) setNavState(next)
         // Root of Home has nothing to pop to: the caller decides what to do instead.
-        return next !== null
+        if (!next) return false
+        if (Platform.OS === 'web') window.history.back()
+        else setNavState(next)
+        return true
       },
     }),
     [],
@@ -89,6 +136,8 @@ function Shell() {
 
   // Android back: sheet → screen → Home tab; the app only closes on an explicit confirmation.
   useEffect(() => {
+    // BackHandler is native-only; on web the browser's own back control drives navigation.
+    if (Platform.OS === 'web') return
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (exitRef.current) {
         setExitAsk(false)
@@ -271,11 +320,13 @@ function Shell() {
 export default function App() {
   return (
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
-      <AuthProvider>
-        <CartProvider>
-          <Shell />
-        </CartProvider>
-      </AuthProvider>
+      <DialogProvider>
+        <AuthProvider>
+          <CartProvider>
+            <Shell />
+          </CartProvider>
+        </AuthProvider>
+      </DialogProvider>
     </SafeAreaProvider>
   )
 }

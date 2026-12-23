@@ -169,8 +169,7 @@ export async function procurementRoutes(app: FastifyInstance) {
   })
   app.get('/admin/stock/losses',async req => {
     await requireAdmin(req)
-    return q(`SELECT l.*,w.name AS warehouse_name,b.code AS batch_code,p.name AS product_name,p.unit,
-      round(l.quantity*l.unit_cost_vnd) AS loss_vnd FROM inventory_losses l
+    return q(`SELECT l.*,w.name AS warehouse_name,b.code AS batch_code,p.name AS product_name,p.unit FROM inventory_losses l
       JOIN warehouses w ON w.id=l.warehouse_id JOIN batches b ON b.id=l.batch_id
       JOIN products p ON p.id=b.product_id ORDER BY l.recorded_at DESC`)
   })

@@ -7,11 +7,12 @@ import { productPrice } from '@agrimarket/core'
 import { ApiError, API_BASE, api } from './api'
 import { useAuth } from './auth'
 import { useCart } from './cart'
+import { useConfirm } from './dialog'
 import { storage } from './storage'
 import { favourites, recentlyViewed, useMemory } from './memory'
 import {
   FREE_SHIPPING_FROM_VND, ORDER_STATUS, PAYMENT_METHOD, PAYMENT_STATUS,
-  codDue, dateVN, discountSplit, qty, qtyStep, vnd,
+  codDue, dateVN, orderAmounts, orderLineTotals, qty, qtyStep, REFUND_STATUS, REVIEW_STATUS, vnd,
 } from './format'
 import { imgUrl, type Nav, type Route } from './nav'
 import { radius, space, theme, font } from './theme'
@@ -70,7 +71,7 @@ export function Screen({ nav, route }: { nav: Nav; route: Route }) {
     case 'scan':
       return <ScanScreen nav={nav} />
     case 'trace':
-      return <TraceScreen nav={nav} token={route.token} />
+      return <TraceScreen nav={nav} token={route.token} scanned={route.scanned} />
     case 'checkout':
       return <CheckoutScreen nav={nav} initialCode={route.code} />
     case 'vouchers':
@@ -144,7 +145,8 @@ function ProductScreen({ nav, productKey }: { nav: Nav; productKey: string }) {
   const inCart = cart?.items.find((item) => item.product_id === p.id)?.quantity ?? 0
   const remaining = Math.max(0, p.available - inCart)
   const quantity = Math.min(amount, remaining)
-  const canAdd = p.in_stock && quantity >= step && !adding
+  // A residual below one step (e.g. 0.25 kg left) is still buyable; only an empty remainder goes to the cart.
+  const canAdd = p.in_stock && quantity > 0 && !adding
 
   async function addToCart(openCart = false) {
     if (!canAdd || !p) return
@@ -202,8 +204,8 @@ function ProductScreen({ nav, productKey }: { nav: Nav; productKey: string }) {
             <Text style={s.stepText}>+</Text>
           </Pressable>
           <View style={{ flex: 1 }}>
-            <Button label={remaining < step ? 'Xem giỏ' : 'Mua ngay'} disabled={adding}
-              onPress={() => remaining < step ? nav.openCart() : void addToCart(true)} />
+            <Button label={remaining <= 0 ? 'Xem giỏ' : 'Mua ngay'} disabled={adding}
+              onPress={() => remaining <= 0 ? nav.openCart() : void addToCart(true)} />
           </View>
         </View>
       )}
@@ -284,6 +286,7 @@ function ProductScreen({ nav, productKey }: { nav: Nav; productKey: string }) {
 
 export function CartScreen({ nav }: { nav: Nav }) {
   const { cart, setQty, reload, clear, merge, syncError, retrySync, dismissRejected } = useCart()
+  const confirm = useConfirm()
   const { user } = useAuth()
   const [error, setError] = useState<string | null>(null)
   // The server's own price of this basket: near-expiry lots are discounted per batch and the
@@ -352,14 +355,25 @@ export function CartScreen({ nav }: { nav: Nav }) {
   const change = (productId: string, next: number) =>
     void setQty(productId, next).catch((e: Error) => setError(e.message))
   const quote = !pricingError && priced?.cart === cart ? priced.quote : null
-  const nearExpiry = quote ? quote.lines.reduce((s, l) => s + l.allocations.reduce((a, x) => a + x.discount_vnd, 0), 0) : 0
-  const goodsListed = quote ? quote.subtotal_vnd + nearExpiry : cart.subtotal_vnd
+  const goodsListed = quote ? quote.gross_subtotal_vnd : cart.subtotal_vnd
+  const lotDiscount = quote ? quote.batch_discount_vnd : 0
   const goodsNet = quote ? quote.subtotal_vnd : cart.subtotal_vnd
   const shipFee = quote ? quote.ship_fee_vnd : cart.ship_fee_estimate_vnd
   const total = quote ? quote.total_vnd : cart.total_estimate_vnd
   const untilFree = FREE_SHIPPING_FROM_VND - goodsNet
-  const clearCart = () =>
-    void clear().catch((e: Error) => setError(e.message))
+  const clearCart = async () => {
+    const ok = await confirm({
+      title: 'Xoá toàn bộ giỏ hàng?',
+      message: `${cart.items.length} sản phẩm sẽ bị bỏ khỏi giỏ hàng.`,
+      confirmLabel: 'Xoá hết',
+      destructive: true,
+    })
+    if (ok) await clear().catch((e: Error) => setError(e.message))
+  }
+  const removeLine = async (productId: string, name: string) => {
+    const ok = await confirm({ title: 'Xóa sản phẩm khỏi giỏ?', message: name, confirmLabel: 'Xóa', destructive: true })
+    if (ok) change(productId, 0)
+  }
 
   return (
     <Scroll reload={() => void reload()}>
@@ -404,7 +418,7 @@ export function CartScreen({ nav }: { nav: Nav }) {
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`Xóa ${i.name} khỏi giỏ`}
-              onPress={() => change(i.product_id, 0)}
+              onPress={() => void removeLine(i.product_id, i.name)}
               hitSlop={8}
               style={({ pressed }) => [s.removeBtn, pressed && s.stepBtnPressed]}
             >
@@ -417,7 +431,7 @@ export function CartScreen({ nav }: { nav: Nav }) {
       <ErrorText message={error} />
       <Card>
         <Row label="Tiền hàng theo giá niêm yết" value={vnd(goodsListed)} />
-        {nearExpiry > 0 && <Row label="Giảm lô cận hạn" value={`−${vnd(nearExpiry)}`} />}
+        {lotDiscount > 0 && <Row label="Giảm giá theo lô" value={`−${vnd(lotDiscount)}`} />}
         <Row label={quote ? 'Phí giao (theo giỏ hiện tại)' : 'Phí giao (ước tính)'} value={shipFee === 0 ? 'Miễn phí' : vnd(shipFee)} />
         <Divider />
         <View style={s.between}>
@@ -579,7 +593,8 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
       if (!attempt) {
         if (!selected || !quote) return
         attempt = { key: newIdempotencyKey(), body: {
-          address_id: selected, payment_method: payment, quote_version: quote.version, promotion_code: promo ?? undefined, note,
+          // A rejected code is shown with its reason but never submitted with the order.
+          address_id: selected, payment_method: payment, quote_version: quote.version, promotion_code: quote.promotion ? promo ?? undefined : undefined, note,
         } }
         await storage.set(storageKey, JSON.stringify(attempt))
       }
@@ -654,9 +669,6 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
       setBusy(false)
     }
   }
-
-  // Same split as the web checkout: the listed goods total, the near-expiry saving, then the total.
-  const nearExpiry = quote ? quote.lines.reduce((s, l) => s + l.allocations.reduce((a, x) => a + x.discount_vnd, 0), 0) : 0
 
   if (placed) {
     return (
@@ -810,8 +822,9 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
       )}
       {quote && (
         <Card>
-          <Row label="Tiền hàng theo giá niêm yết" value={vnd(quote.subtotal_vnd + nearExpiry)} />
-          {nearExpiry > 0 && <Row label="Giảm lô cận hạn" value={`−${vnd(nearExpiry)}`} />}
+          <Row label="Tiền hàng theo giá niêm yết" value={vnd(quote.gross_subtotal_vnd)} />
+          {quote.batch_discount_vnd > 0 && <Row label="Giảm giá theo lô" value={`−${vnd(quote.batch_discount_vnd)}`} />}
+          <Row label="Tiền hàng sau giảm lô" value={vnd(quote.subtotal_vnd)} />
           {quote.promotion_discount_vnd > 0 && <Row label="Khuyến mãi" value={`−${vnd(quote.promotion_discount_vnd)}`} />}
           <Row label={quote.ship_fee_final ? 'Phí giao' : 'Phí giao (tạm tính)'} value={quote.ship_fee_vnd === 0 ? 'Miễn phí' : vnd(quote.ship_fee_vnd)} />
           <Divider />
@@ -904,7 +917,7 @@ function OrdersScreen({ nav }: { nav: Nav }) {
             disabled={!valid(range.from) || !valid(range.to)}
             onPress={() => setApplied({ from: range.from, to: range.to })}
           />
-          {(applied.from || applied.to) && (
+          {!!(applied.from || applied.to) && (
             <Button
               label="Xóa lọc ngày"
               variant="ghost"
@@ -947,11 +960,12 @@ const COMPLAINT_TYPES = [
 
 function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
   const { data: o, error, reload } = useFetch<Order>(() => api<Order>(`/me/orders/${id}`), [id])
+  const confirm = useConfirm()
   const { reload: cartReload } = useCart()
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   // The complaint form opens on the line the shopper picked; nothing is sent until they describe it.
-  const [reporting, setReporting] = useState<{ lineId: string; batchId: string | null } | null>(null)
+  const [reporting, setReporting] = useState<{ lineId: string; allocationId: string | null } | null>(null)
   const [complaintType, setComplaintType] = useState('QUALITY')
   const [complaintText, setComplaintText] = useState('')
   if (!o) {
@@ -964,8 +978,8 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
 
   const cancellable = ['PENDING', 'CONFIRMED', 'PREPARING'].includes(o.status)
   const reviewable = ['DELIVERED', 'COMPLETED'].includes(o.status)
-  // Shared rule: lot discount and voucher are two halves of one `discount_vnd`, never added twice.
-  const split = discountSplit({ discount_vnd: o.discount_vnd ?? 0, promotion_snapshot: o.promotion_snapshot })
+  const amounts = orderAmounts(o)
+  const complaintOptionsFor = (lineId: string) => (o.complaint_options ?? []).filter((x) => x.order_line_id === lineId)
   const paid = o.payment?.paid_vnd ?? 0
   const due = codDue({
     payment_method: o.payment_method,
@@ -1002,6 +1016,14 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
   }
 
   async function cancel() {
+    const ok = await confirm({
+      title: 'Hủy đơn hàng này?',
+      message: 'Đơn sẽ bị hủy và không thể khôi phục.',
+      confirmLabel: 'Hủy đơn',
+      cancelLabel: 'Giữ đơn',
+      destructive: true,
+    })
+    if (!ok) return
     setBusy(true)
     setActionError(null)
     try {
@@ -1022,9 +1044,7 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
       await api('/me/complaints', {
         method: 'POST',
         body: {
-          order_id: id,
-          order_line_id: reporting.lineId,
-          batch_id: reporting.batchId,
+          allocation_id: reporting.allocationId,
           type: complaintType,
           description: complaintText,
         },
@@ -1086,7 +1106,12 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
           <Text style={s.cardTitle}>
             {l.product_name} · {qty(l.quantity)} {l.unit}
           </Text>
-          <Text style={s.price}>{vnd(l.quantity * l.unit_price_vnd)}</Text>
+          <Text style={s.price}>{vnd(orderLineTotals(l).net_vnd)}</Text>
+          {orderLineTotals(l).lot_vnd > 0 && (
+            <Text style={s.muted}>
+              Giá niêm yết {vnd(orderLineTotals(l).gross_vnd)} · giảm giá theo lô {vnd(orderLineTotals(l).lot_vnd)}
+            </Text>
+          )}
           {l.allocations.map((a, i) => (
             <Text key={i} style={s.muted}>
               Lô {a.batch_code} · giữ {qty(a.reserved_qty)} · đã xuất {qty(a.shipped_qty)}
@@ -1094,7 +1119,7 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
           ))}
           {reviewable && l.review && (
             <Text style={s.muted}>
-              Đã đánh giá {l.review.rating}★{l.review.status !== 'VISIBLE' ? ' (chờ duyệt)' : ''}
+              Đã đánh giá {l.review.rating}★{l.review.status !== 'VISIBLE' ? ` · ${REVIEW_STATUS[l.review.status] ?? l.review.status}` : ''}
             </Text>
           )}
           {reviewable && !l.review && (
@@ -1109,18 +1134,35 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
               label={reporting?.lineId === l.id ? 'Đóng biểu mẫu' : 'Báo cáo vấn đề'}
               variant="ghost"
               onPress={() =>
-                setReporting(reporting?.lineId === l.id ? null : { lineId: l.id, batchId: l.allocations[0]?.batch_id ?? null })
+                setReporting(reporting?.lineId === l.id ? null : {
+                  lineId: l.id,
+                  allocationId: complaintOptionsFor(l.id).length === 1 ? complaintOptionsFor(l.id)[0].allocation_id : null,
+                })
               }
             />
           )}
           {reporting?.lineId === l.id && (
             <View style={s.form}>
+              {complaintOptionsFor(l.id).length === 0 && (
+                <Text style={s.muted}>Chưa có lô đã xuất để khiếu nại.</Text>
+              )}
+              {complaintOptionsFor(l.id).length > 1 && (
+                <Choice
+                  label="Lô hàng"
+                  value={reporting.allocationId ?? ''}
+                  options={complaintOptionsFor(l.id).map((x) => ({
+                    value: x.allocation_id,
+                    label: `Lô ${x.batch_code} · đã xuất ${qty(x.shipped_qty)} ${l.unit}`,
+                  }))}
+                  onChange={(v) => setReporting({ lineId: l.id, allocationId: v })}
+                />
+              )}
               <Choice label="Loại vấn đề" value={complaintType} options={COMPLAINT_TYPES} onChange={setComplaintType} />
               <Field label="Mô tả" value={complaintText} onChangeText={setComplaintText} placeholder="Tối thiểu 10 ký tự" />
               <Button
                 label="Gửi khiếu nại"
                 busy={busy}
-                disabled={complaintText.trim().length < 10}
+                disabled={complaintText.trim().length < 10 || !reporting.allocationId}
                 onPress={() => void report()}
               />
             </View>
@@ -1138,12 +1180,13 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
       </Card>
 
       <Card>
-        <Row label="Tiền hàng" value={vnd(o.subtotal_vnd ?? 0)} />
-        {split.lot_vnd > 0 && <Row label="Giảm giá lô cận hạn" value={`−${vnd(split.lot_vnd)}`} />}
-        {split.voucher_vnd > 0 && (
+        <Row label="Tiền hàng niêm yết" value={vnd(amounts.gross_vnd)} />
+        {amounts.lot_vnd > 0 && <Row label="Giảm giá theo lô" value={`−${vnd(amounts.lot_vnd)}`} />}
+        <Row label="Tiền hàng sau giảm lô" value={vnd(amounts.subtotal_vnd)} />
+        {amounts.voucher_vnd > 0 && (
           <Row
             label={o.promotion_snapshot?.code ? `Voucher ${o.promotion_snapshot.code}` : 'Voucher'}
-            value={`−${vnd(split.voucher_vnd)}`}
+            value={`−${vnd(amounts.voucher_vnd)}`}
           />
         )}
         <Row label="Phí giao hàng" value={o.ship_fee_vnd ? vnd(o.ship_fee_vnd) : 'Miễn phí'} />
@@ -1170,7 +1213,7 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
             <Row
               key={i}
               label={r.reason || 'Yêu cầu hoàn tiền'}
-              value={`${vnd(r.amount_vnd)} · ${r.status === 'COMPLETED' ? 'Đã hoàn' : 'Đang xử lý'}`}
+              value={`${vnd(r.amount_vnd)} · ${REFUND_STATUS[r.status] ?? r.status}`}
             />
           ))}
         </Card>
@@ -1184,7 +1227,7 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
           <Row label="Đã giao" value={dateVN(o.shipment.delivered_at)} />
         </Card>
       )}
-      {o.cancel_reason && <Text style={s.muted}>Lý do hủy: {o.cancel_reason}</Text>}
+      {!!o.cancel_reason && <Text style={s.muted}>Lý do hủy: {o.cancel_reason}</Text>}
       {cancellable && <Button label="Hủy đơn" variant="secondary" busy={busy} onPress={() => void cancel()} />}
       {canReorder && <Button icon="repeat-outline" label="Mua lại (giá hiện tại)" variant="secondary" busy={busy} onPress={() => void reorder()} />}
       <ErrorText message={actionError} />
@@ -1251,8 +1294,12 @@ function TraceComplaintScreen({ nav, route }: { nav: Nav; route: Extract<Route, 
   )
 }
 
-export function TraceScreen({ nav, token }: { nav: Nav; token: string }) {
-  const { data, error, reload } = useFetch<TracePayload>(() => api<TracePayload>(`/t/${encodeURIComponent(token)}`), [token])
+export function TraceScreen({ nav, token, scanned }: { nav: Nav; token: string; scanned?: boolean }) {
+  // The QR scan POST already counted this view; the dossier GET must not count it again.
+  const { data, error, reload } = useFetch<TracePayload>(
+    () => api<TracePayload>(`/t/${encodeURIComponent(token)}${scanned ? '?count=0' : ''}`),
+    [token, scanned],
+  )
 
   if (!data) {
     return (
@@ -1278,7 +1325,7 @@ export function TraceScreen({ nav, token }: { nav: Nav; token: string }) {
         </View>
       )}
       {data.qr_status !== 'ACTIVE' && <Badge label={data.qr_status === 'REPLACED' ? 'Tem đã được thay thế' : 'Tem đã bị vô hiệu hóa'} tone="warn" />}
-      {data.batch.is_demo && data.alert?.level !== 'DEMO' && <Badge label="Hồ sơ minh họa" tone="warn" />}
+      {data.batch.is_demo && data.alert?.level !== 'DEMO' && <Badge label="Dữ liệu mẫu" tone="warn" />}
 
       <Text style={s.kicker}>Hồ sơ truy xuất nguồn gốc</Text>
       <Text style={s.h1}>{data.product.name}</Text>
@@ -1362,6 +1409,16 @@ export function TraceScreen({ nav, token }: { nav: Nav; token: string }) {
       ))}
 
       <SectionLabel>Phiếu kiểm nghiệm ({data.lab_tests.length})</SectionLabel>
+      {data.pending_lab_result && (
+        <View style={s.alert}>
+          <Text style={s.alertTitle}>Có kết quả kiểm nghiệm mới đang chờ xử lý</Text>
+          <Text style={s.body}>
+            Phòng {data.pending_lab_result.laboratory ?? 'kiểm nghiệm'} ghi nhận kết quả{' '}
+            {data.pending_lab_result.overall_result === 'PASS' ? 'đạt' : 'không đạt'} ngày{' '}
+            {dateVN(data.pending_lab_result.resulted_at ?? data.pending_lab_result.sampled_at)}. Kết quả này chưa được xác nhận nên chưa thay thế kết quả đang có hiệu lực.
+          </Text>
+        </View>
+      )}
       {data.lab_tests.length === 0 && <EmptyState title="Chưa có phiếu kiểm nghiệm." />}
       {data.lab_tests.map((t) => (
         <Card key={t.id}>
@@ -1370,7 +1427,8 @@ export function TraceScreen({ nav, token }: { nav: Nav; token: string }) {
             <Badge label={t.overall_result} tone={t.overall_result === 'PASS' && !data.alert ? 'leaf' : 'warn'} />
           </View>
           <Text style={s.muted}>Lấy mẫu {dateVN(t.sampled_at)}</Text>
-          {t.is_demo && <Badge label="Phiếu minh hoạ (DEMO)" tone="warn" />}
+          {t.superseded && <Badge label="Lịch sử · đã thay thế" tone="muted" />}
+          {t.is_demo && <Badge label="Dữ liệu mẫu" tone="warn" />}
           {t.notes ? <Text style={s.muted}>{t.notes}</Text> : null}
         </Card>
       ))}
@@ -1384,7 +1442,10 @@ export function TraceScreen({ nav, token }: { nav: Nav; token: string }) {
               <Text style={s.muted}>
                 {c.number} · {c.issuer ?? '—'}
               </Text>
-              <Text style={s.muted}>Hiệu lực đến {dateVN(c.valid_until)}</Text>
+              <Text style={s.muted}>
+                Hiệu lực {dateVN(c.valid_from)} → {c.valid_until ? dateVN(c.valid_until) : 'không thời hạn'}
+              </Text>
+              {c.scope ? <Text style={s.muted}>Phạm vi: {c.scope}</Text> : null}
             </Card>
           ))}
         </>

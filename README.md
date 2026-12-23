@@ -96,6 +96,8 @@ Hướng dẫn đầy đủ (cài đặt, database, migrations, Expo Go, xử l�
 - Bất biến chống bán quá tồn nằm ở câu `UPDATE … WHERE on_hand_qty - reserved_qty >= $n RETURNING` bên trong transaction đặt hàng.
 - Phân bổ lô mặc định FIFO theo ngày nhập kho; FEFO bật được ở `/admin/cai-dat` (`settings.allocation_strategy`).
 - Giao hàng **chỉ trong tỉnh Hưng Yên**: địa chỉ lưu bằng mã xã/phường (`wards.code`), server kiểm lại vùng giao trong transaction đặt hàng. Phí 20.000₫, miễn phí từ 500.000₫.
+- Đơn: `tổng = tiền hàng sau giảm lô − voucher + phí giao`. COD chỉ ghi đã thu sau khi giao; đơn chuyển khoản phải thu tiền (có mã tham chiếu) mới xuất kho.
+- Hoàn tiền theo hàng trả: đúng giá trị thực trả của phần hàng (đã trừ giảm lô và voucher theo tỷ lệ); phí giao chỉ hoàn khi lỗi do cửa hàng. Bồi hoàn không trả hàng phải ghi lý do và không vượt số đã thu. Lượt voucher không được trả lại khi hủy đơn.
 
 ## Vận hành an toàn
 

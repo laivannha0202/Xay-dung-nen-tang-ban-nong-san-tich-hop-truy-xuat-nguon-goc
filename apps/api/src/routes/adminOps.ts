@@ -1,6 +1,6 @@
-import { receiveStock } from '../services/stockReceipt.js'
+import { exceedsHarvest, receiveStock } from '../services/stockReceipt.js'
 import type { FastifyInstance } from 'fastify'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { z } from 'zod'
 import { one, q, tx, txq } from '../db.js'
 import { parse, pagination } from '../lib/validate.js'
@@ -10,7 +10,7 @@ import { SELLABLE_SQL, SHIPPABLE_SQL, TODAY, quantityAllowed, roundQty, roundVnd
 import { audit, batchEvent, releaseAllocations, releaseReservation } from '../services/pricing.js'
 import { normalizeVi } from '../services/serviceArea.js'
 import { csv, sendCsv } from '../lib/csv.js'
-import { refundTotals } from '../services/payments.js'
+import { refundTotals, returnEntitlements } from '../services/payments.js'
 import { cancelOrder } from '../services/orderCancellation.js'
 
 const dateOnly = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Ngày phải có dạng YYYY-MM-DD')
@@ -135,7 +135,9 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       z.object({
         warehouse_id: z.string().uuid(),
         batch_id: z.string().uuid(),
-        quantity_delta: z.number().refine((n) => n !== 0, 'Số lượng điều chỉnh phải khác 0'),
+        quantity_delta: z.number()
+          .refine((n) => n !== 0, 'Số lượng điều chỉnh phải khác 0')
+          .refine((n) => Math.abs(n) <= 100000 && Math.abs(n * 1000 - Math.round(n * 1000)) < 1e-9, 'Số lượng điều chỉnh tối đa 3 chữ số thập phân'),
         reason: z.string().trim().min(5, 'Điều chỉnh tồn phải ghi lý do').max(200),
       }),
       req.body,
@@ -151,6 +153,9 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       if (after < 0) throw new AppError(422, 'INVALID_DATA', 'Tồn kho không được âm.')
       if (after < inv[0]!.reserved_qty) {
         throw new AppError(422, 'INVALID_DATA', 'Không thể điều chỉnh: tồn thực tế sau điều chỉnh nhỏ hơn lượng đang giữ chỗ.')
+      }
+      if (body.quantity_delta > 0 && await exceedsHarvest(c, body.batch_id, body.warehouse_id, after)) {
+        throw new AppError(422, 'INVALID_DATA', 'Điều chỉnh tăng làm tổng số lượng lô vượt sản lượng thu hoạch.')
       }
       await txq(
         c,
@@ -195,10 +200,10 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       `SELECT m.id, m.type, m.quantity, m.on_hand_after, m.reason, m.occurred_at,
               -- Deterministic document number: Nth phiếu of that type in its year, oldest first.
               -- Prefix follows the document, never the movement alone.
-              CASE m.type WHEN 'IN' THEN 'PNK-' WHEN 'OUT' THEN 'PXK-' ELSE 'PDC-' END || to_char(m.occurred_at,'YYYY') || '-' || lpad((
+              CASE m.type WHEN 'IN' THEN 'PNK-' WHEN 'OUT' THEN 'PXK-' ELSE 'PDC-' END || to_char(m.occurred_at,'YYYY') || '-' || to_char((
                  SELECT COUNT(*) FROM stock_movements m2
                   WHERE m2.type=m.type AND date_trunc('year', m2.occurred_at)=date_trunc('year', m.occurred_at)
-                    AND (m2.occurred_at, m2.id) <= (m.occurred_at, m.id))::text, 4, '0') AS doc_code,
+                    AND (m2.occurred_at, m2.id) <= (m.occurred_at, m.id)), 'FM0000') AS doc_code,
               b.code AS batch_code, p.name AS product_name, p.unit,
               w.name AS warehouse_name, u.email AS actor_email, o.code AS order_code
          FROM stock_movements m
@@ -247,11 +252,11 @@ export async function adminOpsRoutes(app: FastifyInstance) {
     }
     if (f.from) {
       params.push(f.from)
-      where.push(`o.placed_at >= $${params.length}::date`)
+      where.push(`(o.placed_at AT TIME ZONE 'Asia/Ho_Chi_Minh') >= $${params.length}::date`)
     }
     if (f.to) {
       params.push(f.to)
-      where.push(`o.placed_at < ($${params.length}::date + interval '1 day')`)
+      where.push(`(o.placed_at AT TIME ZONE 'Asia/Ho_Chi_Minh') < ($${params.length}::date + interval '1 day')`)
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
     const select = `SELECT o.id, o.code, o.status, o.payment_status, o.payment_method, o.total_vnd, o.placed_at,
@@ -270,7 +275,7 @@ export async function adminOpsRoutes(app: FastifyInstance) {
         ['code', 'Mã đơn'], ['status', 'Trạng thái'], ['payment_status', 'Thanh toán'],
         ['payment_method', 'Hình thức'], ['total_vnd', 'Tổng (₫)'], ['placed_at', 'Đặt lúc'],
         ['customer_name', 'Khách'], ['customer_phone', 'Điện thoại'], ['customer_email', 'Email'],
-        ['street', 'Địa chỉ'], ['ward', 'Xã/phường'], ['line_count', 'Số dòng'],
+        ['street', 'Địa chỉ'], ['ward', 'Xã/phường'], ['line_count', 'Số dòng'], ['is_demo', 'Dữ liệu demo'],
       ]))
     }
     params.push(pageSize, (page - 1) * pageSize)
@@ -324,24 +329,32 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       [id],
     )
     if (!order) throw errors.notFound('đơn hàng')
-    const lines = await q(
-      `SELECT l.*, (SELECT jsonb_agg(jsonb_build_object(
+    // `allocations` is what is (or was) actually picked; superseded rows are history only, so a
+    // packing slip can never list a lot that was swapped out.
+    const allocationsWhere = (statuses: string) => `(SELECT jsonb_agg(jsonb_build_object(
                 'id', a.id, 'batch_id', a.batch_id, 'batch_code', b.code, 'expiry_date', b.expiry_date,
                 'reserved_qty', a.reserved_qty, 'shipped_qty', a.shipped_qty, 'status', a.status,
                 'safety_status', b.safety_status, 'quality_status', b.quality_status,
                 'unit_price_vnd', a.unit_price_vnd, 'discount_vnd', a.discount_vnd,
-                'warehouse_id', a.warehouse_id) ORDER BY b.code)
+                'warehouse_id', a.warehouse_id, 'warehouse_name', w.name) ORDER BY b.code)
               FROM order_line_allocations a LEFT JOIN batches b ON b.id=a.batch_id
-             WHERE a.order_line_id=l.id) AS allocations
+              LEFT JOIN warehouses w ON w.id=a.warehouse_id
+             WHERE a.order_line_id=l.id AND a.status ${statuses})`
+    const lines = await q(
+      `SELECT l.*, ${allocationsWhere(`IN ('ACTIVE','NEEDS_REALLOCATION')`)} AS allocations,
+              ${allocationsWhere(`NOT IN ('ACTIVE','NEEDS_REALLOCATION')`)} AS history_allocations
          FROM order_lines l WHERE l.order_id=$1`,
       [id],
     )
+    const packingReady = preShipment.includes(order.status as string)
+      ? !order.needs_reallocation && (await q(unreadyOrderLines, [id])).length === 0
+      : order.status !== 'CANCELLED'
     // COD must follow the money actually collected, not one arbitrary row: an order can hold a
     // stale UNPAID row created at checkout plus the PAID receipt, and `ORDER BY created_at` would
     // hand the printer the stale one and re-charge the customer. Sum every PAID row, and let the
     // newest PAID receipt supply method/reference/paid_at.
     const payment = await one(
-      `SELECT COALESCE(SUM(amount_vnd) FILTER (WHERE status='PAID'),0)::int AS paid_vnd,
+      `SELECT COALESCE(SUM(amount_vnd) FILTER (WHERE status='PAID'),0)::bigint AS paid_vnd,
               BOOL_OR(status='PAID') AS is_paid,
               (ARRAY_AGG(method ORDER BY paid_at DESC NULLS LAST, created_at DESC))[1] AS method,
               (ARRAY_AGG(reference ORDER BY paid_at DESC NULLS LAST, created_at DESC))[1] AS reference,
@@ -353,10 +366,13 @@ export async function adminOpsRoutes(app: FastifyInstance) {
     const lateTransfers = await q(`SELECT id, amount_vnd, reference, received_at, refunded_at, refund_reference
       FROM late_bank_transfers WHERE order_id=$1 ORDER BY received_at DESC`, [id])
     const shipment = await one(`SELECT * FROM shipments WHERE order_id=$1`, [id])
-    const returns = await q(`SELECT r.*, b.code AS batch_code, l.product_name, l.unit, w.name AS warehouse_name
+    const returnRows = await q<{ id: string; refund_id: string | null }>(`SELECT r.*, b.code AS batch_code, l.product_name, l.unit, w.name AS warehouse_name,
+        (SELECT f.id FROM refund_requests f WHERE f.return_id=r.id AND f.status<>'REJECTED') AS refund_id
       FROM order_returns r JOIN order_line_allocations a ON a.id=r.allocation_id
       JOIN order_lines l ON l.id=a.order_line_id JOIN batches b ON b.id=a.batch_id
       JOIN warehouses w ON w.id=r.warehouse_id WHERE r.order_id=$1 ORDER BY r.received_at DESC`, [id])
+    const entitlements = returnRows.length ? await tx((c) => returnEntitlements(c, id)) : new Map<string, number>()
+    const returns = returnRows.map((r) => ({ ...r, refundable_vnd: entitlements.get(r.id) ?? 0 }))
     const movements = await q(
       `SELECT m.*, b.code AS batch_code FROM stock_movements m JOIN batches b ON b.id=m.batch_id
         WHERE m.source_type='ORDER' AND m.source_id=$1 ORDER BY m.occurred_at`,
@@ -367,7 +383,9 @@ export async function adminOpsRoutes(app: FastifyInstance) {
         WHERE a.entity_type='order' AND a.entity_id=$1 ORDER BY a.created_at`,
       [id],
     )
-    return { ...order, lines, payment, refunds, late_transfers: lateTransfers, shipment, returns, movements, audit: auditTrail }
+    const delivery_note = (order.address_snapshot as { note?: string } | null)?.note ?? ''
+    return { ...order, delivery_note, packing_ready: packingReady, lines, payment, refunds,
+      late_transfers: lateTransfers, shipment, returns, movements, audit: auditTrail }
   })
 
   const transitions: Record<string, { from: string[]; to: string }> = {
@@ -394,6 +412,17 @@ export async function adminOpsRoutes(app: FastifyInstance) {
         if (!o) throw errors.notFound('đơn hàng')
         if (!rule.from.includes(o.status)) {
           throw new AppError(409, 'INVALID_TRANSITION', `Không thể chuyển từ ${o.status} sang ${rule.to}.`)
+        }
+        if (action === 'deliver') {
+          // Goods recalled or spoiled while on the road must come back, not be handed over.
+          const unsafe = await txq<{ code: string }>(c,
+            `SELECT b.code FROM batches b WHERE b.id IN (
+               SELECT a.batch_id FROM order_line_allocations a JOIN order_lines l ON l.id=a.order_line_id
+                WHERE l.order_id=$1 AND a.shipped_qty>0)
+               AND NOT (b.safety_status='NORMAL' AND b.quality_status='PASS' AND b.expiry_date >= ${TODAY})`, [id])
+          if (unsafe.length) {
+            throw errors.conflict('BATCH_BLOCKED', `Lô ${unsafe.map((b) => b.code).join(', ')} đã bị thu hồi, khóa hoặc hết hạn. Ghi nhận giao thất bại và nhận hàng về khu cách ly.`)
+          }
         }
         if (action === 'retry_delivery') {
           const shipment = await txq(c, `SELECT id FROM shipments WHERE order_id=$1 AND status='FAILED' FOR UPDATE`, [id])
@@ -628,15 +657,22 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       req.body ?? {},
     )
     const out = await tx(async (c) => {
-      const orders = await txq<{ status: string; code: string }>(
+      const orders = await txq<{ status: string; code: string; payment_method: string; payment_status: string; total_vnd: number }>(
         c,
-        `SELECT status, code FROM orders WHERE id=$1 FOR UPDATE`,
+        `SELECT status, code, payment_method, payment_status, total_vnd FROM orders WHERE id=$1 FOR UPDATE`,
         [id],
       )
       const o = orders[0]
       if (!o) throw errors.notFound('đơn hàng')
       if (!preShipment.includes(o.status)) {
         throw new AppError(409, 'INVALID_TRANSITION', 'Chỉ xuất kho cho đơn chưa giao.')
+      }
+      const { paid: paidVnd, reserved: refundedOrPending } = await refundTotals(c, id)
+      if (o.payment_method === 'BANK_TRANSFER' && o.total_vnd > 0 && paidVnd === 0) {
+        throw errors.conflict('PAYMENT_BLOCKED', 'Đơn chuyển khoản chưa được xác nhận thanh toán, không thể xuất kho.')
+      }
+      if (paidVnd > 0 && refundedOrPending >= paidVnd) {
+        throw errors.conflict('PAYMENT_BLOCKED', 'Đơn đã hoàn tiền toàn bộ hoặc đang chờ hoàn tiền toàn bộ, không thể xuất kho.')
       }
       await txq(c, `SELECT b.id FROM batches b WHERE b.id IN (
         SELECT a.batch_id FROM order_line_allocations a JOIN order_lines l ON l.id=a.order_line_id
@@ -729,9 +765,9 @@ export async function adminOpsRoutes(app: FastifyInstance) {
     )
     await tx(async (c) => {
       await txq(c, "SELECT pg_advisory_xact_lock(hashtext('payment_statement_import'))")
-      const orders = await txq<{ status: string; payment_status: string; total_vnd: number }>(
+      const orders = await txq<{ status: string; payment_status: string; payment_method: string; total_vnd: number }>(
         c,
-        `SELECT status, payment_status, total_vnd FROM orders WHERE id=$1 FOR UPDATE`,
+        `SELECT status, payment_status, payment_method, total_vnd FROM orders WHERE id=$1 FOR UPDATE`,
         [id],
       )
       const o = orders[0]
@@ -745,6 +781,12 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       }
       if (body.reference && (await txq(c, "SELECT id FROM payments WHERE status='PAID' AND reference=$1 UNION ALL SELECT id FROM late_bank_transfers WHERE reference=$1", [body.reference])).length) {
         throw errors.conflict('TRANSFER_REFERENCE_EXISTS', 'Tham chiếu thu tiền đã được ghi nhận.')
+      }
+      if (o.payment_method === 'COD' && !['DELIVERED', 'COMPLETED'].includes(o.status)) {
+        throw errors.conflict('PAYMENT_BLOCKED', 'Đơn COD chỉ ghi nhận đã thu sau khi giao thành công.')
+      }
+      if (o.payment_method === 'BANK_TRANSFER' && !body.reference) {
+        throw errors.invalid('Nhập mã tham chiếu chuyển khoản.')
       }
       await txq(c, `UPDATE payments SET status='PAID', paid_at=now(), reference=$3, recorded_by=$2 WHERE order_id=$1 AND status='UNPAID'`, [
         id, s.sub, body.reference,
@@ -768,10 +810,10 @@ export async function adminOpsRoutes(app: FastifyInstance) {
     await requireAdmin(req)
     return q(
       `SELECT r.*, o.code AS order_code, u.email AS customer_email,
-              'HT-' || to_char(r.created_at,'YYYY') || '-' || lpad((
+              'HT-' || to_char(r.created_at,'YYYY') || '-' || to_char((
                  SELECT COUNT(*) FROM refund_requests r2
                   WHERE date_trunc('year', r2.created_at)=date_trunc('year', r.created_at)
-                    AND (r2.created_at, r2.id) <= (r.created_at, r.id))::text, 4, '0') AS doc_code
+                    AND (r2.created_at, r2.id) <= (r.created_at, r.id)), 'FM0000') AS doc_code
          FROM refund_requests r JOIN orders o ON o.id=r.order_id JOIN users u ON u.id=o.customer_id
         ORDER BY r.created_at DESC`,
     )
@@ -788,15 +830,15 @@ export async function adminOpsRoutes(app: FastifyInstance) {
     }), req.body)
     const result = await tx(async (c) => {
       await txq(c, "SELECT pg_advisory_xact_lock(hashtext('payment_statement_import'))")
-      const [order] = await txq<{ status: string; payment_method: string; cancelled_at: Date | null }>(c,
-        `SELECT status, payment_method, cancelled_at FROM orders WHERE id=$1 FOR UPDATE`, [id])
+      const [order] = await txq<{ status: string; payment_method: string; placed_at: Date }>(c,
+        `SELECT status, payment_method, placed_at FROM orders WHERE id=$1 FOR UPDATE`, [id])
       if (!order) throw errors.notFound('đơn hàng')
       if (order.status !== 'CANCELLED' || order.payment_method !== 'BANK_TRANSFER') {
-        throw errors.conflict('LATE_TRANSFER_BLOCKED', 'Chỉ ghi nhận chuyển khoản đến muộn cho đơn chuyển khoản đã hủy.')
+        throw errors.conflict('LATE_TRANSFER_BLOCKED', 'Chỉ ghi nhận chuyển khoản chưa vào sổ cho đơn chuyển khoản đã hủy.')
       }
-      if (!order.cancelled_at) throw errors.conflict('CANCELLATION_DATE_UNKNOWN', 'Đơn cũ thiếu thời điểm hủy để đối soát khoản nhận muộn.')
-      if (Date.parse(body.received_at) < order.cancelled_at.getTime() || Date.parse(body.received_at) > Date.now()) {
-        throw errors.invalid('Thời điểm nhận tiền phải nằm sau khi hủy đơn và không quá thời điểm hiện tại.')
+      // The money may have arrived before the cancellation and only shown up on a later statement.
+      if (Date.parse(body.received_at) < order.placed_at.getTime() || Date.parse(body.received_at) > Date.now()) {
+        throw errors.invalid('Thời điểm nhận tiền phải từ lúc đặt đơn đến hiện tại.')
       }
       if ((await txq(c, "SELECT id FROM payments WHERE status='PAID' AND reference=$1", [body.reference])).length) {
         throw errors.conflict('TRANSFER_REFERENCE_EXISTS', 'Tham chiếu thu tiền đã được ghi nhận.')
@@ -836,15 +878,63 @@ export async function adminOpsRoutes(app: FastifyInstance) {
   app.post('/admin/refunds', async (req, reply) => {
     const s = await requireAdmin(req)
     const body = parse(
-      z.object({ order_id: z.string().uuid(), amount_vnd: z.number().int().positive().max(2_147_483_647), reason: z.string().trim().min(3).max(300) }),
+      z.object({
+        order_id: z.string().uuid(),
+        kind: z.enum(['COMPENSATION', 'RETURN']).default('COMPENSATION'),
+        return_id: z.string().uuid().optional(),
+        // Delivery fee goes back only when the shop is at fault.
+        include_shipping: z.boolean().default(false),
+        // Optional for RETURN: defaults to the full value of the returned goods.
+        amount_vnd: z.number().int().positive().max(2_147_483_647).optional(),
+        reason: z.string().trim().min(3).max(300),
+        request_key: z.string().trim().min(8).max(80),
+      }),
       req.body,
     )
+    if (body.kind === 'RETURN' && !body.return_id) throw errors.invalid('Chọn phiếu nhận trả hàng để hoàn tiền.')
+    if (body.kind === 'COMPENSATION' && (body.return_id || body.include_shipping || !body.amount_vnd)) {
+      throw errors.invalid('Bồi hoàn không kèm trả hàng cần nhập số tiền; không gắn phiếu trả hoặc phí giao.')
+    }
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify([body.order_id, body.kind, body.return_id, body.include_shipping, body.amount_vnd, body.reason]))
+      .digest('hex')
     const r = await tx(async (c) => {
-      const o = await txq(c, `SELECT id FROM orders WHERE id=$1 FOR UPDATE`, [body.order_id])
+      const o = await txq<{ ship_fee_vnd: number }>(c, `SELECT ship_fee_vnd FROM orders WHERE id=$1 FOR UPDATE`, [body.order_id])
       if (o.length === 0) throw errors.notFound('đơn hàng')
+      const [existing] = await txq<{ id: string; fingerprint: string | null }>(
+        c,
+        `SELECT id, fingerprint FROM refund_requests WHERE order_id=$1 AND request_key=$2`,
+        [body.order_id, body.request_key],
+      )
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) {
+          throw new AppError(409, 'IDEMPOTENCY_MISMATCH', 'Khóa yêu cầu này đã dùng cho một yêu cầu hoàn tiền khác.')
+        }
+        return { id: existing.id, replayed: true }
+      }
       const { paid: paidVnd, reserved } = await refundTotals(c, body.order_id)
       if (paidVnd === 0) throw new AppError(422, 'INVALID_DATA', 'Đơn chưa ghi nhận khoản thu nào, không thể hoàn tiền.')
-      if (reserved + body.amount_vnd > paidVnd) {
+      let amount = body.amount_vnd ?? 0
+      let shipping = 0
+      if (body.kind === 'RETURN') {
+        const goods = (await returnEntitlements(c, body.order_id)).get(body.return_id!)
+        if (goods === undefined) throw errors.notFound('phiếu nhận trả của đơn này')
+        if ((await txq(c, `SELECT 1 FROM refund_requests WHERE return_id=$1 AND status<>'REJECTED'`, [body.return_id])).length) {
+          throw errors.conflict('RETURN_ALREADY_REFUNDED', 'Phiếu trả hàng này đã có yêu cầu hoàn tiền.')
+        }
+        if (body.include_shipping) {
+          const already = await txq(c, `SELECT 1 FROM refund_requests WHERE order_id=$1 AND shipping_vnd>0 AND status<>'REJECTED'`, [body.order_id])
+          if (already.length) throw errors.conflict('SHIPPING_ALREADY_REFUNDED', 'Phí giao của đơn đã được hoàn.')
+          shipping = o[0]!.ship_fee_vnd
+        }
+        amount = body.amount_vnd ?? goods + shipping
+        if (amount > goods + shipping) {
+          throw errors.invalid(`Tiền hoàn vượt giá trị hàng trả (${(goods + shipping).toLocaleString('vi-VN')}₫).`)
+        }
+        shipping = Math.min(shipping, amount)
+        if (amount <= 0) throw errors.invalid('Hàng trả không còn giá trị để hoàn.')
+      }
+      if (reserved + amount > paidVnd) {
         throw new AppError(
           422,
           'INVALID_DATA',
@@ -853,14 +943,15 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       }
       const row = await txq<{ id: string }>(
         c,
-        `INSERT INTO refund_requests (order_id, amount_vnd, reason) VALUES ($1,$2,$3) RETURNING id`,
-        [body.order_id, body.amount_vnd, body.reason],
+        `INSERT INTO refund_requests (order_id, amount_vnd, reason, request_key, fingerprint, kind, return_id, shipping_vnd)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+        [body.order_id, amount, body.reason, body.request_key, fingerprint, body.kind, body.return_id ?? null, shipping],
       )
       await audit(c, s.sub, 'refund.created', 'order', body.order_id, body.reason, null,
-        { refund_id: row[0]!.id, amount_vnd: body.amount_vnd })
-      return { id: row[0]!.id }
+        { refund_id: row[0]!.id, amount_vnd: amount, kind: body.kind, shipping_vnd: shipping })
+      return { id: row[0]!.id, replayed: false }
     })
-    return reply.code(201).send(r)
+    return reply.code(r.replayed ? 200 : 201).send({ id: r.id })
   })
 
   app.post('/admin/refunds/:id/:action', async (req) => {
@@ -930,6 +1021,9 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       req.body,
     )
     if (body.type === 'PERCENT' && body.value > 90) throw errors.invalid('Giảm giá tối đa 90%.')
+    if (!(Date.parse(body.end_at) > Date.parse(body.start_at))) {
+      throw errors.invalid('Ngày kết thúc phải sau ngày bắt đầu.')
+    }
     const r = await tx(async (c) => {
       const dupe = await txq(c, `SELECT 1 FROM promotions WHERE upper(code)=upper($1)`, [body.code])
       if (dupe.length) throw new AppError(409, 'CODE_EXISTS', 'Mã khuyến mãi đã tồn tại.')
@@ -964,8 +1058,19 @@ export async function adminOpsRoutes(app: FastifyInstance) {
          FROM reviews r JOIN products p ON p.id=r.product_id
          JOIN order_lines l ON l.id=r.order_line_id JOIN orders o ON o.id=l.order_id
          LEFT JOIN customer_profiles cp ON cp.user_id=r.customer_id
-        ORDER BY r.created_at DESC LIMIT 200`,
+        ORDER BY r.created_at DESC`,
     )
+  })
+
+  app.post('/admin/reviews/:id/show', async (req) => {
+    const s = await requireAdmin(req)
+    const { id } = parse(z.object({ id: z.string().uuid() }), req.params)
+    await tx(async (c) => {
+      const rows = await txq(c, `UPDATE reviews SET status='VISIBLE', hidden_reason=NULL WHERE id=$1 AND status='HIDDEN' RETURNING id`, [id])
+      if (!rows.length) throw errors.conflict('INVALID_STATE', 'Đánh giá không ở trạng thái ẩn.')
+      await audit(c, s.sub, 'review.restored', 'review', id)
+    })
+    return { ok: true }
   })
 
   app.post('/admin/reviews/:id/hide', async (req) => {
@@ -1049,6 +1154,9 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       req.body,
     )
     await tx(async (c) => {
+      const current = await txq<{ status: string }>(c, `SELECT status FROM complaints WHERE id=$1 FOR UPDATE`, [id])
+      if (current.length === 0) throw errors.notFound('khiếu nại')
+      if (current[0]!.status === 'CLOSED') throw new AppError(409, 'COMPLAINT_CLOSED', 'Khiếu nại đã đóng.')
       await txq(c, `UPDATE complaints SET status=$2, resolution=COALESCE(NULLIF($3,''),resolution), updated_at=now() WHERE id=$1`, [
         id, body.status, body.resolution,
       ])
@@ -1072,7 +1180,10 @@ export async function adminOpsRoutes(app: FastifyInstance) {
     const rows = await q(
       `SELECT u.id, u.email, u.status, u.created_at, cp.name, cp.phone,
               (SELECT COUNT(*)::int FROM orders o WHERE o.customer_id=u.id) AS order_count,
-              (SELECT COALESCE(SUM(o.total_vnd),0)::int FROM orders o WHERE o.customer_id=u.id AND o.payment_status IN ('PAID','PARTIALLY_REFUNDED','REFUNDED')) AS spent_vnd
+              ((SELECT COALESCE(SUM(p.amount_vnd),0)::bigint FROM payments p JOIN orders po ON po.id=p.order_id
+                 WHERE po.customer_id=u.id AND p.status='PAID' AND NOT po.is_demo)
+               - (SELECT COALESCE(SUM(r.amount_vnd),0)::bigint FROM refund_requests r JOIN orders ro ON ro.id=r.order_id
+                 WHERE ro.customer_id=u.id AND r.status='COMPLETED' AND NOT ro.is_demo)) AS spent_vnd
          FROM users u LEFT JOIN customer_profiles cp ON cp.user_id=u.id
          ${where} ORDER BY u.created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params,
@@ -1120,7 +1231,16 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       [id],
     )
     const addresses = await q(`SELECT * FROM addresses WHERE user_id=$1 AND deleted_at IS NULL`, [id])
-    return { ...user, orders, addresses }
+    // Totals cover every order, not just the 50 listed.
+    const summary = await one<{ order_count: number; spent_vnd: number }>(
+      `SELECT (SELECT COUNT(*)::int FROM orders WHERE customer_id=$1) AS order_count,
+              (SELECT COALESCE(SUM(p.amount_vnd),0)::bigint FROM payments p JOIN orders o ON o.id=p.order_id
+                WHERE o.customer_id=$1 AND p.status='PAID' AND NOT o.is_demo)
+            - (SELECT COALESCE(SUM(r.amount_vnd),0)::bigint FROM refund_requests r JOIN orders o ON o.id=r.order_id
+                WHERE o.customer_id=$1 AND r.status='COMPLETED' AND NOT o.is_demo) AS spent_vnd`,
+      [id],
+    )
+    return { ...user, ...summary, orders, addresses }
   })
 
   // ================= ADM-13 Reports =================
@@ -1179,7 +1299,7 @@ export async function adminOpsRoutes(app: FastifyInstance) {
        FROM delivered d JOIN order_lines l ON l.order_id=d.id
        LEFT JOIN order_line_allocations a ON a.order_line_id=l.id AND a.shipped_qty>0 GROUP BY l.id
      ), losses AS (
-       SELECT quantity*unit_cost_vnd AS cost FROM inventory_losses
+       SELECT loss_vnd AS cost FROM inventory_losses
        WHERE (recorded_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date BETWEEN $1::date AND $2::date
        UNION ALL
        SELECT r.quantity*a.shipped_unit_cost_vnd FROM order_returns r
@@ -1211,31 +1331,32 @@ export async function adminOpsRoutes(app: FastifyInstance) {
     const from = f.from ?? todayVN(-30)
     const to = f.to ?? todayVN()
     const ordersByStatus = await q(
-      `SELECT status, COUNT(*)::int AS count, COALESCE(SUM(total_vnd),0)::int AS total_vnd FROM orders
-        WHERE placed_at::date BETWEEN $1::date AND $2::date GROUP BY status ORDER BY status`,
+      `SELECT status, COUNT(*)::int AS count, COALESCE(SUM(total_vnd),0)::bigint AS total_vnd FROM orders
+        WHERE NOT is_demo AND (placed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date BETWEEN $1::date AND $2::date GROUP BY status ORDER BY status`,
       [from, to],
     )
     const inventoryByBatch = await q(
-      `SELECT b.code AS batch_code, p.name AS product_name, b.expiry_date, b.quality_status, b.safety_status,
+      `SELECT b.code AS batch_code, p.name AS product_name, p.unit, b.expiry_date, b.quality_status, b.safety_status,
               COALESCE(SUM(i.on_hand_qty),0) AS on_hand, COALESCE(SUM(i.reserved_qty),0) AS reserved,
               COALESCE(SUM(i.on_hand_qty - i.reserved_qty),0) AS available
          FROM batches b JOIN products p ON p.id=b.product_id
-         LEFT JOIN inventory i ON i.batch_id=b.id GROUP BY b.id, p.name ORDER BY b.expiry_date`,
+         LEFT JOIN inventory i ON i.batch_id=b.id GROUP BY b.id, p.name, p.unit ORDER BY b.expiry_date`,
     )
     const batchesByState = await one(
       `SELECT
-        COUNT(*) FILTER (WHERE expiry_date >= ${TODAY} AND publication_status='PUBLISHED' AND safety_status='NORMAL')::int AS active,
+        COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM inventory i JOIN products p ON p.id=b.product_id
+          WHERE i.batch_id=b.id AND ${SELLABLE_SQL}))::int AS active,
         COUNT(*) FILTER (WHERE expiry_date >= ${TODAY} AND expiry_date <= ${TODAY}+7)::int AS near_expiry,
         COUNT(*) FILTER (WHERE expiry_date < ${TODAY})::int AS expired,
         COUNT(*) FILTER (WHERE safety_status='HOLD')::int AS hold,
         COUNT(*) FILTER (WHERE safety_status='RECALLED')::int AS recalled
-       FROM batches`,
+       FROM batches b`,
     )
     const labTests = await q(`SELECT overall_result, COUNT(*)::int AS count FROM lab_tests WHERE is_effective GROUP BY overall_result`)
     const qrScans = await q(
       `SELECT b.code AS batch_code, COUNT(s.id)::int AS scans, MAX(s.scanned_at) AS last_scan
          FROM qr_codes q JOIN batches b ON b.id=q.batch_id LEFT JOIN qr_scans s ON s.qr_id=q.id
-        WHERE s.scanned_at IS NULL OR s.scanned_at::date BETWEEN $1::date AND $2::date
+        WHERE s.scanned_at IS NULL OR (s.scanned_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date BETWEEN $1::date AND $2::date
         GROUP BY b.code ORDER BY scans DESC LIMIT 50`,
       [from, to],
     )
@@ -1247,7 +1368,8 @@ export async function adminOpsRoutes(app: FastifyInstance) {
     await requireAdmin(req)
     return q(
       `SELECT r.*, b.code AS batch_code, p.name AS product_name,
-              (SELECT COUNT(*)::int FROM recall_contacts rc WHERE rc.recall_id=r.id) AS affected_count
+              (SELECT COUNT(DISTINCT rc.customer_id)::int FROM recall_contacts rc WHERE rc.recall_id=r.id) AS affected_count,
+              (SELECT COUNT(*)::int FROM recall_contacts rc WHERE rc.recall_id=r.id) AS affected_order_count
          FROM recalls r JOIN batches b ON b.id=r.batch_id JOIN products p ON p.id=b.product_id
         ORDER BY r.started_at DESC`,
     )
@@ -1326,7 +1448,7 @@ export async function adminOpsRoutes(app: FastifyInstance) {
         [id],
       )
       for (const sh of shipped) {
-        const stage = sh.status === 'SHIPPING' ? 'SHIPPING' : 'DELIVERED'
+        const stage = sh.status === 'SHIPPING' ? 'SHIPPING' : sh.status === 'DELIVERY_FAILED' ? 'FAILED' : 'DELIVERED'
         await txq(
           c,
           `INSERT INTO recall_contacts (recall_id, order_id, customer_id, stage, affected_qty)
@@ -1354,12 +1476,17 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       [id],
     )
     if (!recall) throw errors.notFound('đợt thu hồi')
-    const contacts = await q(
-      `SELECT rc.*, o.code AS order_code, u.email AS customer_email, cp.name AS customer_name, cp.phone AS customer_phone
+    // Stage and returned quantity follow the order as it is now, not as it was when recalled.
+    const contacts = await q<{ customer_id: string }>(
+      `SELECT rc.*, o.code AS order_code, u.email AS customer_email, cp.name AS customer_name, cp.phone AS customer_phone,
+              CASE o.status WHEN 'SHIPPING' THEN 'SHIPPING' WHEN 'DELIVERY_FAILED' THEN 'FAILED' ELSE 'DELIVERED' END AS stage,
+              COALESCE((SELECT SUM(ret.quantity) FROM order_returns ret
+                 JOIN order_line_allocations a ON a.id=ret.allocation_id
+                WHERE ret.order_id=rc.order_id AND a.batch_id=$2),0) AS returned_qty
          FROM recall_contacts rc JOIN orders o ON o.id=rc.order_id JOIN users u ON u.id=rc.customer_id
          LEFT JOIN customer_profiles cp ON cp.user_id=u.id
-        WHERE rc.recall_id=$1 ORDER BY rc.stage, o.placed_at`,
-      [id],
+        WHERE rc.recall_id=$1 ORDER BY o.status, o.placed_at`,
+      [id, recall.batch_id],
     )
     const pendingOrders = await q(
       `SELECT DISTINCT o.id, o.code, o.status, o.total_vnd, u.email AS customer_email
@@ -1369,7 +1496,8 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       [recall.batch_id],
     )
     const inventory = await q(`SELECT warehouse_id, on_hand_qty, reserved_qty, (on_hand_qty-reserved_qty) AS available FROM inventory WHERE batch_id=$1`, [recall.batch_id])
-    return { ...recall, contacts, pending_orders: pendingOrders, inventory }
+    const affected_customer_count = new Set(contacts.map((contact) => contact.customer_id)).size
+    return { ...recall, contacts, affected_customer_count, pending_orders: pendingOrders, inventory }
   })
 
   app.post('/admin/recalls/:id/contacts/:contactId', async (req) => {

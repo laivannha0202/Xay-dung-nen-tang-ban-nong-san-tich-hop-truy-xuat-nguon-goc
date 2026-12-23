@@ -59,27 +59,34 @@ function GridCard({ p, onOpen }: { p: Product; onOpen: () => void }) {
 
   return (
     <View style={s.card}>
+      {/* The photo's open-area is a sibling of the heart, never its ancestor: nested buttons are invalid HTML. */}
+      <View style={s.photoWrap}>
+        {p.image ? (
+          <Image source={{ uri: imgUrl(p.image, 384) ?? undefined }} style={s.photo} resizeMode="cover" />
+        ) : (
+          <View style={[s.photo, s.photoFallback]}>
+            <Ionicons name="leaf" size={26} color={theme.border} />
+          </View>
+        )}
+        {p.has_batch_promo && !out ? (
+          <View style={s.promoTag}>
+            <Text style={s.promoTagText}>Ưu đãi</Text>
+          </View>
+        ) : null}
+        {out ? (
+          <View style={s.outTag}>
+            <Text style={s.promoTagText}>Hết hàng</Text>
+          </View>
+        ) : null}
+        <Pressable
+          onPress={onOpen}
+          accessibilityRole="button"
+          accessibilityLabel={`${p.name}, ${vnd(p.base_price_vnd)} mỗi ${p.unit}`}
+          style={StyleSheet.absoluteFill}
+        />
+        <HeartButton id={p.id} />
+      </View>
       <Pressable onPress={onOpen} accessibilityRole="button" accessibilityLabel={`${p.name}, ${vnd(p.base_price_vnd)} mỗi ${p.unit}`}>
-        <View style={s.photoWrap}>
-          {p.image ? (
-            <Image source={{ uri: imgUrl(p.image, 384) ?? undefined }} style={s.photo} resizeMode="cover" />
-          ) : (
-            <View style={[s.photo, s.photoFallback]}>
-              <Ionicons name="leaf" size={26} color={theme.border} />
-            </View>
-          )}
-          {p.has_batch_promo && !out ? (
-            <View style={s.promoTag}>
-              <Text style={s.promoTagText}>Ưu đãi</Text>
-            </View>
-          ) : null}
-          {out ? (
-            <View style={s.outTag}>
-              <Text style={s.promoTagText}>Hết hàng</Text>
-            </View>
-          ) : null}
-          <HeartButton id={p.id} />
-        </View>
         <Text style={s.name} numberOfLines={2}>
           {p.name}
         </Text>

@@ -2,7 +2,7 @@ import Link from 'next/link'
 import { notFound, redirect } from 'next/navigation'
 import { authCookie, currentCustomer } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
-import { vnd, qty, dateTimeVN, ORDER_STATUS, PAYMENT_STATUS, PAYMENT_METHOD } from '@/lib/format'
+import { vnd, qty, dateTimeVN, ORDER_STATUS, PAYMENT_STATUS, PAYMENT_METHOD, orderAmounts } from '@/lib/format'
 import { Icon, StatusPill, SectionHeader, Alert } from '@agrimarket/ui'
 
 interface Order {
@@ -11,6 +11,11 @@ interface Order {
   status: string
   payment_status: string
   payment_method: string
+  gross_subtotal_vnd: number
+  batch_discount_vnd: number
+  subtotal_vnd: number
+  discount_vnd: number
+  ship_fee_vnd: number
   total_vnd: number
   placed_at: string
   address_snapshot: Record<string, string>
@@ -31,6 +36,7 @@ export default async function OrderSuccessPage({ params }: { params: Promise<{ i
   const order = await serverFetch<Order>(`/me/orders/${id}`, await authCookie())
   if (!order) notFound()
   const addr = order.address_snapshot as Record<string, string>
+  const money = orderAmounts(order)
 
   return (
     <div className="mx-auto max-w-2xl space-y-4">
@@ -91,7 +97,17 @@ export default async function OrderSuccessPage({ params }: { params: Promise<{ i
           <div className="rounded-lg bg-sand-50 p-3 text-sm">
             <p className="text-xs font-medium tracking-wide text-ink-500 uppercase">Thanh toán</p>
             <p className="mt-1 text-ink-700">{PAYMENT_METHOD[order.payment_method] ?? order.payment_method}</p>
-            <p className="mt-1 text-lg font-semibold tabular-nums text-ink-900">{vnd(order.total_vnd)}</p>
+            <dl className="mt-2 space-y-1 text-ink-700">
+              <div className="flex justify-between"><dt>Tiền hàng theo giá niêm yết</dt><dd className="tabular-nums">{vnd(money.gross_vnd)}</dd></div>
+              {money.lot_vnd > 0 && (
+                <div className="flex justify-between text-brand-700"><dt>Giảm giá theo lô</dt><dd className="tabular-nums">−{vnd(money.lot_vnd)}</dd></div>
+              )}
+              {money.voucher_vnd > 0 && (
+                <div className="flex justify-between text-brand-700"><dt>Voucher</dt><dd className="tabular-nums">−{vnd(money.voucher_vnd)}</dd></div>
+              )}
+              <div className="flex justify-between"><dt>Phí giao</dt><dd className="tabular-nums">{money.ship_vnd === 0 ? 'Miễn phí' : vnd(money.ship_vnd)}</dd></div>
+            </dl>
+            <p className="mt-2 flex justify-between text-lg font-semibold tabular-nums text-ink-900"><span>Tổng</span><span>{vnd(money.total_vnd)}</span></p>
           </div>
         </div>
 

@@ -4,6 +4,22 @@ import { errors } from '../lib/errors.js'
 import { quantityAllowed, roundQty } from './invariants.js'
 import { audit, batchEvent } from './pricing.js'
 
+/**
+ * Physical units of a batch if one warehouse held `onHand`: on hand everywhere, every shipped unit
+ * (with a customer, quarantined or disposed) and recorded losses. Never more than was harvested.
+ */
+export async function exceedsHarvest(c: Tx, batchId: string, warehouseId: string, onHand: number): Promise<boolean> {
+  // Serializes every increase of one batch across warehouses; the sum below is a new statement,
+  // so it sees whatever the previous lock holder committed.
+  await txq(c, `SELECT pg_advisory_xact_lock(hashtext('batch_harvest:' || $1::text))`, [batchId])
+  const [row] = await txq<{ total: number; harvested: number }>(c, `SELECT $3::numeric
+      + COALESCE((SELECT SUM(on_hand_qty) FROM inventory WHERE batch_id=$1 AND warehouse_id<>$2),0)
+      + COALESCE((SELECT SUM(shipped_qty) FROM order_line_allocations WHERE batch_id=$1),0)
+      + COALESCE((SELECT SUM(quantity) FROM inventory_losses WHERE batch_id=$1),0) AS total,
+      (SELECT harvested_qty FROM batches WHERE id=$1) AS harvested`, [batchId, warehouseId, onHand])
+  return row!.total > row!.harvested
+}
+
 export async function receiveStock(c: Tx, actor: string, body: {
   warehouse_id: string; batch_id: string; quantity: number; reason: string; receipt_key?: string
 }, fromPurchase = false) {
@@ -47,9 +63,13 @@ export async function receiveStock(c: Tx, actor: string, body: {
     [body.warehouse_id, body.batch_id],
   )
   const after = roundQty(inv[0]!.on_hand_qty + body.quantity)
+  if (await exceedsHarvest(c, body.batch_id, body.warehouse_id, after)) {
+    throw errors.conflict('HARVEST_QUANTITY_EXCEEDED', 'Tổng nhập nguồn vượt sản lượng của lô.')
+  }
   await txq(
     c,
-    `UPDATE inventory SET on_hand_qty=$3, received_at=now(), updated_at=now()
+    `UPDATE inventory SET on_hand_qty=$3,
+            received_at=CASE WHEN on_hand_qty > 0 THEN received_at ELSE now() END, updated_at=now()
       WHERE warehouse_id=$1 AND batch_id=$2`,
     [body.warehouse_id, body.batch_id, after],
   )

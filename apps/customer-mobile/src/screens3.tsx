@@ -1,8 +1,9 @@
 import { useState } from 'react'
-import { Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native'
+import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native'
 import { ApiError, api } from './api'
 import { useAuth } from './auth'
-import { dateVN } from './format'
+import { useConfirm } from './dialog'
+import { dateVN, REVIEW_STATUS } from './format'
 import type { Nav } from './nav'
 import { space, theme, font } from './theme'
 import { useFetch } from './useFetch'
@@ -95,7 +96,7 @@ export function ReviewsScreen() {
           <View style={s.between}>
             <Text style={[s.cardTitle, s.flex]}>{r.product_name}</Text>
             <Badge
-              label={r.status === 'VISIBLE' ? 'Đã duyệt' : 'Đang chờ duyệt'}
+              label={REVIEW_STATUS[r.status] ?? r.status}
               tone={r.status === 'VISIBLE' ? 'leaf' : 'warn'}
             />
           </View>
@@ -310,6 +311,7 @@ export function ProfileScreen() {
 
 /** Address book: add, edit, delete (with confirmation) and set the default — same rules as the site. */
 export function AddressBookScreen() {
+  const confirm = useConfirm()
   const { user } = useAuth()
   const { data, error, reload } = useFetch<Address[]>(() => api<Address[]>('/me/addresses'), [])
   const [editing, setEditing] = useState<Address | 'new' | null>(null)
@@ -371,22 +373,22 @@ export function AddressBookScreen() {
     }
   }
 
-  function confirmDelete(a: Address) {
-    Alert.alert('Xóa địa chỉ?', `${a.recipient_name} · ${a.phone}`, [
-      { text: 'Giữ lại', style: 'cancel' },
-      {
-        text: 'Xóa',
-        style: 'destructive',
-        onPress: () => {
-          void api(`/me/addresses/${a.id}`, { method: 'DELETE' })
-            .then(() => {
-              if (editing !== 'new' && editing?.id === a.id) setEditing(null)
-              reload()
-            })
-            .catch((e: unknown) => setFormError(readError(e, 'Không xóa được địa chỉ.')))
-        },
-      },
-    ])
+  async function confirmDelete(a: Address) {
+    const ok = await confirm({
+      title: 'Xóa địa chỉ này?',
+      message: `${a.recipient_name} · ${a.phone}`,
+      confirmLabel: 'Xóa',
+      cancelLabel: 'Giữ lại',
+      destructive: true,
+    })
+    if (!ok) return
+    try {
+      await api(`/me/addresses/${a.id}`, { method: 'DELETE' })
+      if (editing !== 'new' && editing?.id === a.id) setEditing(null)
+      reload()
+    } catch (e) {
+      setFormError(readError(e, 'Không xóa được địa chỉ.'))
+    }
   }
 
   return (

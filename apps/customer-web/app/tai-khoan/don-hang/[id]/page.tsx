@@ -2,7 +2,7 @@ import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { authCookie } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
-import { vnd, qty, dateTimeVN, ORDER_STATUS, PAYMENT_STATUS, PAYMENT_METHOD, ORDER_TIMELINE, discountSplit } from '@/lib/format'
+import { vnd, qty, dateTimeVN, ORDER_STATUS, PAYMENT_STATUS, PAYMENT_METHOD, ORDER_TIMELINE, REFUND_STATUS, orderAmounts, orderLineTotals } from '@/lib/format'
 import { OrderActions } from '@/components/order-actions'
 import { BuyAgain } from '@/components/buy-again'
 import { Icon, StatusPill, Alert, Badge } from '@agrimarket/ui'
@@ -14,7 +14,10 @@ export interface OrderDetail {
   promotion_snapshot: { code?: string; name?: string; discount_vnd?: number } | null
   payment_status: string
   payment_method: string
+  gross_subtotal_vnd: number
+  batch_discount_vnd: number
   subtotal_vnd: number
+  /** Voucher discount only. */
   discount_vnd: number
   ship_fee_vnd: number
   total_vnd: number
@@ -32,16 +35,25 @@ export interface OrderDetail {
     unit_price_vnd: number
     total_vnd: number
     review: { id: string; rating: number; comment: string } | null
+    /** Live lots only. */
     allocations: Array<{
+      id: string
       batch_id: string
       batch_code: string
       qr_token: string | null
-      qty?: number
       reserved_qty: number
       shipped_qty: number
       discount_vnd: number
       safety_status: string
     }>
+  }>
+  complaint_options: Array<{
+    allocation_id: string
+    order_line_id: string
+    batch_id: string
+    batch_code: string
+    product_name: string
+    shipped_qty: number
   }>
   updated_at: string
   payment: { paid_vnd: number; is_paid: boolean; paid_at: string | null; method: string | null; reference: string | null } | null
@@ -57,7 +69,7 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
   const order = await serverFetch<OrderDetail>(`/me/orders/${id}`, await authCookie())
   if (!order) notFound()
   const addr = order.address_snapshot as Record<string, string>
-  const split = discountSplit(order)
+  const money = orderAmounts(order)
   // Money still owed, from the shared rule: none on a cancelled or failed order, never negative.
   // COD and bank transfer both read the sum of PAID receipts, so a part-paid order is honest.
   const due = STOPPED.has(order.status) ? 0 : Math.max(0, order.total_vnd - (order.payment?.paid_vnd ?? 0))
@@ -146,11 +158,16 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
               <li key={l.id} className="rounded-lg border border-ink-100 p-3 text-sm">
                 <div className="flex flex-wrap justify-between gap-2">
                   <p className="font-medium text-ink-900">{l.product_name} · {qty(l.quantity)} {l.unit}</p>
-                  <p className="font-medium">{vnd(l.total_vnd)}</p>
+                  <p className="text-right">
+                    {orderLineTotals(l).lot_vnd > 0 && (
+                      <span className="mr-2 text-xs text-ink-500 line-through">{vnd(orderLineTotals(l).gross_vnd)}</span>
+                    )}
+                    <span className="font-medium">{vnd(l.total_vnd)}</span>
+                  </p>
                 </div>
                 <ul className="mt-1 space-y-0.5 text-xs text-ink-600">
-                  {(l.allocations ?? []).map((a, i) => (
-                    <li key={i} className="flex flex-wrap items-center gap-1">
+                  {l.allocations.map((a) => (
+                    <li key={a.id} className="flex flex-wrap items-center gap-1">
                       {a.qr_token ? (
                         <Link href={`/t/${a.qr_token}`} className="rounded bg-ink-50 px-1.5 py-0.5 font-mono text-[11px] text-brand-700 hover:underline">
                           {a.batch_code}
@@ -158,7 +175,7 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
                       ) : (
                         <span className="rounded bg-ink-50 px-1.5 py-0.5 font-mono text-[11px]">{a.batch_code}</span>
                       )}
-                      giữ {qty(a.reserved_qty ?? a.qty ?? 0)} · đã xuất {qty(a.shipped_qty)}
+                      giữ {qty(a.reserved_qty)} · đã xuất {qty(a.shipped_qty)}
                       {a.discount_vnd > 0 && <span className="text-sand-700">· giảm {vnd(a.discount_vnd)}</span>}
                       {a.safety_status !== 'NORMAL' && <Badge tone="danger">{a.safety_status}</Badge>}
                     </li>
@@ -196,12 +213,13 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
           <section className="card-pad">
             <h2 className="font-semibold text-ink-900">Thanh toán</h2>
             <dl className="mt-2 space-y-1.5 text-sm">
-              <div className="flex justify-between"><dt className="text-ink-600">Tiền hàng (giá gốc)</dt><dd>{vnd(order.subtotal_vnd)}</dd></div>
-              {split.lot_vnd > 0 && (
-                <div className="flex justify-between text-brand-700"><dt>Giảm giá theo lô</dt><dd>−{vnd(split.lot_vnd)}</dd></div>
+              <div className="flex justify-between"><dt className="text-ink-600">Tiền hàng theo giá niêm yết</dt><dd>{vnd(money.gross_vnd)}</dd></div>
+              {money.lot_vnd > 0 && (
+                <div className="flex justify-between text-brand-700"><dt>Giảm giá theo lô</dt><dd>−{vnd(money.lot_vnd)}</dd></div>
               )}
-              {split.voucher_vnd > 0 && (
-                <div className="flex justify-between text-brand-700"><dt>Voucher {order.promotion_snapshot?.code ?? ''}</dt><dd>−{vnd(split.voucher_vnd)}</dd></div>
+              <div className="flex justify-between"><dt className="text-ink-600">Tiền hàng sau giảm lô</dt><dd>{vnd(money.subtotal_vnd)}</dd></div>
+              {money.voucher_vnd > 0 && (
+                <div className="flex justify-between text-brand-700"><dt>Voucher {order.promotion_snapshot?.code ?? ''}</dt><dd>−{vnd(money.voucher_vnd)}</dd></div>
               )}
               <div className="flex justify-between"><dt className="text-ink-600">Phí giao</dt><dd>{order.ship_fee_vnd === 0 ? 'Miễn phí' : vnd(order.ship_fee_vnd)}</dd></div>
               <div className="flex justify-between border-t border-ink-100 pt-1.5 text-base font-semibold">
@@ -220,7 +238,7 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
               )}
               {order.refunds.length > 0 && (
                 <div className="pt-1 text-xs text-ink-600">
-                  Hoàn tiền: {order.refunds.map((r) => `${vnd(r.amount_vnd)} (${r.status})`).join(', ')}
+                  Hoàn tiền: {order.refunds.map((r) => `${vnd(r.amount_vnd)} (${REFUND_STATUS[r.status] ?? r.status})`).join(', ')}
                 </div>
               )}
             </dl>
@@ -237,9 +255,8 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
           id: l.id,
           product_name: l.product_name,
           reviewed: !!l.review,
-          batches: (l.allocations ?? []).map((a) => ({ id: a.batch_id, code: a.batch_code })),
         }))}
-        batches={(order.lines.flatMap((l) => l.allocations ?? [])).map((a) => a.batch_code)}
+        complaintOptions={order.complaint_options}
       />
 
       <Link href="/tai-khoan/don-hang" className="btn-ghost">← Danh sách đơn</Link>

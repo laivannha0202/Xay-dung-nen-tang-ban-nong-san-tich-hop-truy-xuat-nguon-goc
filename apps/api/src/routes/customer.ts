@@ -10,6 +10,7 @@ import { AppError, errors } from '../lib/errors.js'
 import { SELLABLE_SQL, quantityAllowed, roundQty } from '../services/invariants.js'
 import { PROVINCE, requireServiceableWard, serviceAreaSummary } from '../services/serviceArea.js'
 import { FREE_SHIP_THRESHOLD_VND } from '../services/pricing.js'
+import { lineAmountVnd } from '@agrimarket/core'
 import {
   allocateAndReserve,
   audit,
@@ -65,10 +66,10 @@ async function cartPayload(customerId: string) {
       ORDER BY ci.product_id`,
     [customerId],
   )
-  const subtotal = rows.reduce((s, r) => s + Math.round(r.quantity * r.base_price_vnd), 0)
+  const subtotal = rows.reduce((s, r) => s + lineAmountVnd(r.quantity, r.base_price_vnd), 0)
   const shipFee = rows.length ? shipFeeFor(subtotal) : 0
   return {
-    items: rows.map((r) => ({ ...r, line_total_vnd: Math.round(r.quantity * r.base_price_vnd) })),
+    items: rows.map((r) => ({ ...r, line_total_vnd: lineAmountVnd(r.quantity, r.base_price_vnd) })),
     subtotal_vnd: subtotal,
     ship_fee_estimate_vnd: shipFee,
     total_estimate_vnd: subtotal + shipFee,
@@ -268,11 +269,17 @@ export async function customerRoutes(app: FastifyInstance) {
       } catch {
         quote = null
       }
-      return { subtotal: quote?.subtotal_vnd ?? 0, rows: await listWallet(c, s.sub) }
+      return { quote, priceable: items.length === 0 || quote !== null, rows: await listWallet(c, s.sub) }
     })
+    // Eligibility uses the same goods total checkout uses: after batch markdown, before voucher.
+    const subtotal = wallet.quote?.subtotal_vnd ?? 0
     return {
-      subtotal_vnd: wallet.subtotal,
-      items: wallet.rows.map((p) => toView(p, wallet.subtotal, true)),
+      subtotal_vnd: subtotal,
+      gross_subtotal_vnd: wallet.quote?.gross_subtotal_vnd ?? 0,
+      batch_discount_vnd: wallet.quote?.batch_discount_vnd ?? 0,
+      // False when the cart cannot be priced (sold out, delisted): subtotal_vnd is then 0 = unknown.
+      priceable: wallet.priceable,
+      items: wallet.rows.map((p) => toView(p, subtotal, true)),
     }
   })
 
@@ -577,9 +584,10 @@ export async function customerRoutes(app: FastifyInstance) {
       const code = await nextOrderCode(c)
       const [order] = await txq<Receipt>(
         c,
-        `INSERT INTO orders (code, customer_id, payment_method, address_snapshot, subtotal_vnd, discount_vnd,
-                             ship_fee_vnd, total_vnd, promotion_id, promotion_snapshot)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id AS order_id, code, status, payment_status`,
+        `INSERT INTO orders (code, customer_id, payment_method, address_snapshot, gross_subtotal_vnd,
+                             batch_discount_vnd, subtotal_vnd, discount_vnd, ship_fee_vnd, total_vnd,
+                             promotion_id, promotion_snapshot, payment_status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id AS order_id, code, status, payment_status`,
         [
           code, s.sub, body.payment_method,
           JSON.stringify({
@@ -590,20 +598,27 @@ export async function customerRoutes(app: FastifyInstance) {
             ward_code: ward.code,
             note: body.note ?? '',
           }),
-          quote.subtotal_vnd, quote.promotion_discount_vnd, quote.ship_fee_vnd, quote.total_vnd,
+          quote.gross_subtotal_vnd, quote.batch_discount_vnd, quote.subtotal_vnd,
+          // discount_vnd is the voucher alone: subtotal (net of batch markdown) - discount + ship = total.
+          quote.promotion_discount_vnd, quote.ship_fee_vnd, quote.total_vnd,
           quote.promotion?.id ?? null,
           quote.promotion ? JSON.stringify({ ...quote.promotion, discount_vnd: quote.promotion_discount_vnd }) : null,
+          // A voucher can cover the whole order (free shipping from 500.000₫ of goods). Nothing is
+          // collectable then, so there is no receipt to record and the order is paid on creation.
+          quote.total_vnd === 0 ? 'PAID' : 'UNPAID',
         ],
       )
       const orderId = order!.order_id
 
       await allocateAndReserve(c, orderId, quote)
 
-      await txq(
-        c,
-        `INSERT INTO payments (order_id, method, amount_vnd, status) VALUES ($1,$2,$3,'UNPAID')`,
-        [orderId, body.payment_method, quote.total_vnd],
-      )
+      if (quote.total_vnd > 0) {
+        await txq(
+          c,
+          `INSERT INTO payments (order_id, method, amount_vnd, status) VALUES ($1,$2,$3,'UNPAID')`,
+          [orderId, body.payment_method, quote.total_vnd],
+        )
+      }
       if (quote.promotion) {
         // Guarded in SQL: two orders racing for the last use cannot both take it. The loser's
         // transaction rolls back whole — no order, no stock reservation, no consumed use.
@@ -686,13 +701,35 @@ export async function customerRoutes(app: FastifyInstance) {
       `SELECT created_at AS occurred_at FROM audit_logs WHERE entity_type='order' AND entity_id=$1
         AND action='order.reallocated' ORDER BY created_at DESC LIMIT 1`, [orderId],
     )
-    const shipped = lines.flatMap((l) => {
-      const allocs = (l.allocations ?? []) as { shipped_qty: number; safety_status: string; batch_code: string }[]
-      return allocs.filter((a) => a.shipped_qty > 0)
-    })
+    type Alloc = { id: string; status: string; shipped_qty: number; safety_status: string; batch_code: string; batch_id: string }
+    // Allocations still in play (or shipped) are the order's live view. Replaced/released rows are
+    // history: kept so the trail is visible, but not offered for complaints.
+    const complaint_options: Record<string, unknown>[] = []
+    const shipped: Alloc[] = []
+    for (const l of lines as (Record<string, unknown> & { allocations: Alloc[] | null })[]) {
+      const all = (l.allocations ?? []).filter((a) => a && a.id)
+      const live = all.filter((a) => a.status === 'ACTIVE' || a.shipped_qty > 0)
+      l.history_allocations = all.filter((a) => !(a.status === 'ACTIVE' || a.shipped_qty > 0))
+      l.allocations = live
+      for (const a of live) {
+        if (a.shipped_qty > 0) {
+          shipped.push(a)
+          complaint_options.push({
+            allocation_id: a.id,
+            order_line_id: l.id,
+            batch_id: a.batch_id,
+            batch_code: a.batch_code,
+            product_name: l.product_name,
+            shipped_qty: a.shipped_qty,
+          })
+        }
+      }
+    }
+    if (order.total_vnd === 0) payment!.is_paid = true
     return {
       ...order,
       lines,
+      complaint_options,
       payment,
       refunds,
       shipment,
@@ -837,6 +874,8 @@ export async function customerRoutes(app: FastifyInstance) {
         order_id: z.string().uuid().nullish(),
         order_line_id: z.string().uuid().nullish(),
         batch_id: z.string().uuid().nullish(),
+        // A shipped allocation picked from the order's complaint_options; derives order/line/batch.
+        allocation_id: z.string().uuid().nullish(),
         type: z.enum(['QUALITY', 'DAMAGED', 'WRONG_ITEM', 'SUSPECTED_FAKE', 'OTHER']),
         description: z.string().trim().min(10, 'Vui lòng mô tả vấn đề (tối thiểu 10 ký tự)').max(2000),
         // Only files this customer uploaded may be attached; `mime` is re-read from the
@@ -847,29 +886,51 @@ export async function customerRoutes(app: FastifyInstance) {
     )
     const code = await tx(async (c) => {
       let orderId = body.order_id ?? null
+      let lineId = body.order_line_id ?? null
+      let batchId = body.batch_id ?? null
+      if (body.allocation_id) {
+        const [alloc] = await txq<{ order_line_id: string; order_id: string; batch_id: string }>(
+          c,
+          `SELECT a.order_line_id, l.order_id, a.batch_id
+             FROM order_line_allocations a
+             JOIN order_lines l ON l.id = a.order_line_id
+             JOIN orders o ON o.id = l.order_id
+            WHERE a.id = $1 AND o.customer_id = $2 AND a.shipped_qty > 0`,
+          [body.allocation_id, s.sub],
+        )
+        if (!alloc) throw errors.invalid('Lô này chưa được giao cho bạn nên không thể khiếu nại.')
+        if (
+          (body.order_id && body.order_id !== alloc.order_id) ||
+          (body.order_line_id && body.order_line_id !== alloc.order_line_id) ||
+          (body.batch_id && body.batch_id !== alloc.batch_id)
+        ) throw errors.invalid('Thông tin khiếu nại không khớp với lô đã giao.')
+        orderId = alloc.order_id
+        lineId = alloc.order_line_id
+        batchId = alloc.batch_id
+      }
       if (body.order_id) {
         const owned = await txq(c, `SELECT id FROM orders WHERE id = $1 AND customer_id = $2`, [body.order_id, s.sub])
         if (owned.length === 0) throw errors.notFound('đơn hàng')
       }
-      if (body.order_line_id) {
+      if (lineId) {
         const [ownedLine] = await txq<{ order_id: string }>(
           c,
           `SELECT l.order_id FROM order_lines l JOIN orders o ON o.id = l.order_id WHERE l.id = $1 AND o.customer_id = $2`,
-          [body.order_line_id, s.sub],
+          [lineId, s.sub],
         )
         if (!ownedLine) throw errors.notFound('dòng đơn hàng')
         if (orderId && orderId !== ownedLine.order_id) throw errors.invalid('Dòng sản phẩm không thuộc đơn đã chọn.')
         orderId = ownedLine.order_id
       }
-      if (body.batch_id) {
+      if (batchId) {
         if (orderId) {
           const related = await txq(c, `SELECT 1 FROM order_line_allocations a JOIN order_lines l ON l.id=a.order_line_id
             WHERE a.batch_id=$1 AND l.order_id=$2 AND ($3::uuid IS NULL OR l.id=$3) AND a.shipped_qty>0 LIMIT 1`,
-            [body.batch_id, orderId, body.order_line_id ?? null])
+            [batchId, orderId, lineId])
           if (related.length === 0) throw errors.invalid('Lô này chưa được giao theo dòng sản phẩm hoặc đơn đã chọn.')
         } else {
           const b = await txq(c, `SELECT 1 FROM batches WHERE id=$1
-            AND (publication_status='PUBLISHED' OR (published_at IS NOT NULL AND safety_status='RECALLED'))`, [body.batch_id])
+            AND (publication_status='PUBLISHED' OR (published_at IS NOT NULL AND safety_status='RECALLED'))`, [batchId])
           if (b.length === 0) throw errors.notFound('lô hàng')
         }
       }
@@ -886,7 +947,7 @@ export async function customerRoutes(app: FastifyInstance) {
         c,
         `INSERT INTO complaints (code, customer_id, order_id, order_line_id, batch_id, type, description)
          VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-        [ccode, s.sub, orderId, body.order_line_id ?? null, body.batch_id ?? null, body.type, body.description],
+        [ccode, s.sub, orderId, lineId, batchId, body.type, body.description],
       )
       for (const f of body.files ?? []) {
         const owned = await txq<{ mime: string }>(
@@ -940,14 +1001,22 @@ export async function customerRoutes(app: FastifyInstance) {
     const s = await requireCustomer(req)
     const { id } = parse(z.object({ id: z.string().uuid() }), req.params)
     const body = parse(z.object({ content: z.string().trim().min(1).max(2000) }), req.body)
-    const owned = await one(`SELECT status FROM complaints WHERE id = $1 AND customer_id = $2`, [id, s.sub])
-    if (!owned) throw errors.notFound('khiếu nại')
-    if (owned.status === 'CLOSED') throw new AppError(409, 'COMPLAINT_CLOSED', 'Khiếu nại đã đóng.')
-    await q(
-      `INSERT INTO complaint_messages (complaint_id, actor_id, actor_role, content) VALUES ($1,$2,'CUSTOMER',$3)`,
-      [id, s.sub, body.content],
-    )
-    await q(`UPDATE complaints SET updated_at = now() WHERE id = $1`, [id])
+    // Lock the complaint so an admin closing it cannot interleave between the status check and the insert.
+    await tx(async (c) => {
+      const [owned] = await txq<{ status: string }>(
+        c,
+        `SELECT status FROM complaints WHERE id = $1 AND customer_id = $2 FOR UPDATE`,
+        [id, s.sub],
+      )
+      if (!owned) throw errors.notFound('khiếu nại')
+      if (owned.status === 'CLOSED') throw new AppError(409, 'COMPLAINT_CLOSED', 'Khiếu nại đã đóng.')
+      await txq(
+        c,
+        `INSERT INTO complaint_messages (complaint_id, actor_id, actor_role, content) VALUES ($1,$2,'CUSTOMER',$3)`,
+        [id, s.sub, body.content],
+      )
+      await txq(c, `UPDATE complaints SET updated_at = now() WHERE id = $1`, [id])
+    })
     return reply.code(201).send({ ok: true })
   })
 }

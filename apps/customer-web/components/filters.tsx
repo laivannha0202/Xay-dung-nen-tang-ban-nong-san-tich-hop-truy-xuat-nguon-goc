@@ -63,9 +63,9 @@ export function Filters({ categories, values }: { categories: Category[]; values
       <fieldset>
         <legend className="mb-1 block text-[12px] font-semibold text-ink-900">Khoảng giá (₫)</legend>
         <div className="flex items-center gap-1.5">
-          <input name="gia-tu" type="number" min="0" step="5000" defaultValue={values.minPrice} placeholder="Từ" aria-label="Giá từ" className="h-9 w-full rounded-lg border border-ink-300 px-2 text-[13px]" />
+          <input name="gia-tu" type="number" min="0" step="1000" defaultValue={values.minPrice} placeholder="Từ" aria-label="Giá từ" className="h-9 w-full rounded-lg border border-ink-300 px-2 text-[13px]" />
           <span className="text-ink-400">–</span>
-          <input name="gia-den" type="number" min="0" step="5000" defaultValue={values.maxPrice} placeholder="Đến" aria-label="Giá đến" className="h-9 w-full rounded-lg border border-ink-300 px-2 text-[13px]" />
+          <input name="gia-den" type="number" min="0" step="1000" defaultValue={values.maxPrice} placeholder="Đến" aria-label="Giá đến" className="h-9 w-full rounded-lg border border-ink-300 px-2 text-[13px]" />
         </div>
       </fieldset>
 

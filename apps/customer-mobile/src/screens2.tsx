@@ -1,6 +1,5 @@
 import { useRef, useState } from 'react'
 import {
-  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -35,7 +34,7 @@ export function ScanScreen({ nav }: { nav: Nav }) {
     } catch {
       /* scan counter is best-effort; the profile itself decides validity */
     }
-    nav.push({ name: 'trace', token })
+    nav.push({ name: 'trace', token, scanned: true })
   }
   return (
     <ScrollView

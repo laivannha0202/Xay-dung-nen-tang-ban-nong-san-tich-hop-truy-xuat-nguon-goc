@@ -117,12 +117,9 @@ export function CartView() {
   }
 
   const quote = priced?.cart === cart ? priced.quote : null
-  // Near-expiry discount is the gap between the list price of the allocated lots and what the
-  // shopper pays for them; the server subtracts it before the delivery rule is applied.
-  const nearExpiryDiscount = quote
-    ? quote.lines.reduce((s, l) => s + l.allocations.reduce((a, x) => a + x.discount_vnd, 0), 0)
-    : 0
-  const goodsListed = quote ? quote.subtotal_vnd + nearExpiryDiscount : cart.subtotal_vnd
+  // The server splits list price, lot markdown and the net goods the delivery rule is applied to.
+  const goodsListed = quote ? quote.gross_subtotal_vnd : cart.subtotal_vnd
+  const lotDiscount = quote ? quote.batch_discount_vnd : 0
   const goodsNet = quote ? quote.subtotal_vnd : cart.subtotal_vnd
   const shipFee = quote ? quote.ship_fee_vnd : cart.ship_fee_estimate_vnd
   const total = quote ? quote.total_vnd : cart.total_estimate_vnd
@@ -193,10 +190,10 @@ export function CartView() {
             <dt className="text-ink-600">Tiền hàng theo giá niêm yết ({cart.item_count} món)</dt>
             <dd className="font-medium tabular-nums">{vnd(goodsListed)}</dd>
           </div>
-          {nearExpiryDiscount > 0 && (
+          {lotDiscount > 0 && (
             <div className="flex justify-between">
-              <dt className="text-ink-600">Giảm lô cận hạn</dt>
-              <dd className="font-medium tabular-nums text-brand-700">−{vnd(nearExpiryDiscount)}</dd>
+              <dt className="text-ink-600">Giảm giá theo lô</dt>
+              <dd className="font-medium tabular-nums text-brand-700">−{vnd(lotDiscount)}</dd>
             </div>
           )}
           <div className="flex justify-between">

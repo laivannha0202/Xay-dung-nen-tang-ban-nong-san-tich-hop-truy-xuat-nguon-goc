@@ -65,7 +65,9 @@ interface Trace {
     notes: string | null
     is_effective: boolean
     is_demo: boolean
+    superseded: boolean
   }>
+  pending_lab_result: { laboratory: string | null; sampled_at: string; resulted_at: string | null; overall_result: string; is_demo: boolean } | null
   certificates: Array<{ type: string; number: string; issuer: string | null; valid_from: string; valid_until: string | null; scope: string | null }>
   alert: TracePayload['alert']
   qr_status: TracePayload['qr_status']
@@ -89,6 +91,7 @@ interface LabTest {
   metrics: Metric[]
   notes: string | null
   is_demo: boolean
+  superseded: boolean
 }
 
 function metricsOf(raw: unknown): Metric[] {
@@ -121,7 +124,8 @@ export default async function TracePage({ params }: { params: Promise<{ token: s
   if (!trace) notFound()
 
   const tests = trace.lab_tests as unknown as LabTest[]
-  const passed = tests.filter((t) => t.overall_result === 'PASS').length
+  const effective = tests.filter((t) => !t.superseded)
+  const passed = effective.filter((t) => t.overall_result === 'PASS').length
   const image = mediaUrl(trace.product.image)
   const address = [trace.farm?.commune, trace.farm?.district, trace.farm?.province].filter(Boolean).join(', ')
   const recalled = Boolean(trace.recall) || trace.alert?.level === 'RECALL'
@@ -189,11 +193,11 @@ export default async function TracePage({ params }: { params: Promise<{ token: s
       )}
 
       {/* Illustrative rows are labelled before any provenance detail, but after a recall. */}
-      {trace.batch.is_demo && (
+      {trace.batch.is_demo && trace.alert?.level !== 'DEMO' && (
         <div className="flex items-start gap-3 rounded-2xl border border-sand-200 bg-sand-50 p-3.5 text-sand-700">
           <Icon name="alert" className="mt-0.5 h-5 w-5 shrink-0" />
           <div className="min-w-0 text-sm leading-relaxed">
-            <p className="font-bold">Dữ liệu minh hoạ (DEMO)</p>
+            <p className="font-bold">Dữ liệu mẫu (DEMO)</p>
             <p className="mt-0.5">
               Hồ sơ này dùng dữ liệu mẫu để trình diễn giao diện — không phải hồ sơ truy xuất đã xác thực và
               không dùng làm bằng chứng về nguồn gốc hay chất lượng lô hàng.
@@ -229,7 +233,7 @@ export default async function TracePage({ params }: { params: Promise<{ token: s
               {(!blocked || trace.batch.safety_status !== 'NORMAL') && <StatusPill value={trace.batch.safety_status} label={SAFETY[trace.batch.safety_status]} />}
               {(!blocked || trace.batch.quality_status !== 'PASS') && <StatusPill value={trace.batch.quality_status} label={QUALITY[trace.batch.quality_status]} />}
               {trace.batch.is_expired && <Badge tone="neutral">Đã hết hạn</Badge>}
-              {trace.batch.is_demo && <Badge tone="warning">Dữ liệu minh hoạ</Badge>}
+              {trace.batch.is_demo && <Badge tone="warning">Dữ liệu mẫu</Badge>}
               {trace.recall && <Badge tone="danger">Đã thu hồi</Badge>}
             </div>
             <dl className="mt-5 grid grid-cols-2 gap-x-4 gap-y-4 border-t border-ink-100 pt-4 sm:grid-cols-4">
@@ -383,6 +387,16 @@ export default async function TracePage({ params }: { params: Promise<{ token: s
 
       <section className="rounded-[var(--radius-panel)] bg-white p-5 sm:p-6">
         <h2 className="font-semibold text-ink-900">Kết quả kiểm nghiệm</h2>
+        {trace.pending_lab_result && (
+          <div className="mt-3 rounded-xl border border-rose-300 bg-rose-50 p-3.5 text-sm text-rose-900">
+            <p className="font-semibold">Có kết quả kiểm nghiệm mới đang chờ xử lý</p>
+            <p className="mt-0.5">
+              Phòng {trace.pending_lab_result.laboratory ?? 'kiểm nghiệm'} ghi nhận kết quả{' '}
+              {trace.pending_lab_result.overall_result === 'PASS' ? 'đạt' : 'không đạt'} ngày{' '}
+              {dateVN(trace.pending_lab_result.resulted_at ?? trace.pending_lab_result.sampled_at)}. Kết quả này chưa được xác nhận nên chưa thay thế kết quả đang có hiệu lực.
+            </p>
+          </div>
+        )}
         {tests.length === 0 ? (
           <div className="mt-3">
             <EmptyState title="Chưa có phiếu kiểm nghiệm được xác nhận" hint="Lô chỉ được công khai khi có phiếu đạt." icon="shield" />
@@ -390,20 +404,21 @@ export default async function TracePage({ params }: { params: Promise<{ token: s
         ) : (
           <>
             <p className="mt-1 text-sm text-ink-500">
-              {passed}/{tests.length} phiếu đạt.
+              {passed}/{effective.length} phiếu có hiệu lực đạt.
               {tests.some((t) => t.is_demo)
-                ? ' Phiếu minh hoạ (DEMO) — không phải chứng từ do phòng kiểm nghiệm cấp.'
+                ? ' Dữ liệu mẫu (DEMO) — không phải chứng từ do phòng kiểm nghiệm cấp.'
                 : ' Chỉ số dưới đây là bản ghi do phòng kiểm nghiệm cung cấp.'}
             </p>
             <div className="mt-3 space-y-3">
               {tests.map((t) => {
                 const metrics = metricsOf(t.metrics)
                 return (
-                  <div key={t.id} className="rounded-xl border border-ink-200 p-3.5">
+                  <div key={t.id} className={`rounded-xl border border-ink-200 p-3.5 ${t.superseded ? 'opacity-60' : ''}`}>
                     <div className="flex flex-wrap items-center gap-2 text-sm">
                       <span className="font-semibold text-ink-900">{t.laboratory ?? 'Phòng kiểm nghiệm'}</span>
                       <StatusPill value={t.overall_result} label={t.overall_result === 'PASS' ? 'Đạt' : 'Không đạt'} />
-                      {t.is_demo && <Badge tone="warning">Phiếu minh hoạ</Badge>}
+                      {t.superseded && <Badge tone="neutral">Lịch sử · đã thay thế</Badge>}
+                      {t.is_demo && <Badge tone="warning">Dữ liệu mẫu</Badge>}
                       <span className="ml-auto text-xs text-ink-600 tabular-nums">
                         Lấy mẫu {dateVN(t.sampled_at)}
                         {t.resulted_at ? ` · có kết quả ${dateVN(t.resulted_at)}` : ''}
@@ -514,7 +529,7 @@ export default async function TracePage({ params }: { params: Promise<{ token: s
 
       <p className="pb-4 text-center text-xs text-ink-600">
         Thông tin công khai theo lô, không bao gồm dữ liệu liên hệ cá nhân của khách mua.
-        {trace.batch.is_demo ? ' Hồ sơ minh hoạ (DEMO) — không phải chứng từ đã xác thực.' : ''}
+        {trace.batch.is_demo ? ' Hồ sơ dữ liệu mẫu (DEMO) — không phải chứng từ đã xác thực.' : ''}
       </p>
     </div>
   )

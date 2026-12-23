@@ -10,7 +10,8 @@ export default async function LoginPage({
   searchParams: Promise<{ next?: string }>
 }) {
   const sp = await searchParams
-  const next = sp.next && sp.next.startsWith('/') ? sp.next : undefined
+  // Same-site paths only: `//host` and `/\host` are protocol-relative and leave the site.
+  const next = sp.next && /^\/(?![/\\])/.test(sp.next) ? sp.next : undefined
   return (
     <div className="mx-auto max-w-md space-y-4 py-6">
       <header className="text-center">

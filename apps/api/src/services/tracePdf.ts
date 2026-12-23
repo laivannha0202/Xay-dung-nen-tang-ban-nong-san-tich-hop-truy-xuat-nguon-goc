@@ -48,6 +48,13 @@ export interface TracePayload {
     is_demo?: boolean
     metrics: { metric: string; measured_value: string; unit: string; reference_limit: string; result: string }[]
   }[]
+  pending_lab_result?: {
+    laboratory: string | null
+    sampled_at: string
+    resulted_at: string | null
+    overall_result: string
+    is_demo?: boolean
+  } | null
   certificates: { type: string; number: string; issuer: string; valid_from: string; valid_until: string | null }[]
   alert: TraceAlert | null
   qr_status: PublicTrace['qr_status']
@@ -168,6 +175,13 @@ export async function renderTracePdf(trace: TracePayload, token: string): Promis
     for (const m of test.metrics) {
       doc.fontSize(8).fillColor('#444').text(`   - ${m.metric}: ${m.measured_value} ${m.unit} (giới hạn ${m.reference_limit}) — ${m.result === 'PASS' ? 'đạt' : 'không đạt'}`)
     }
+    doc.fillColor('#000')
+  }
+  if (trace.pending_lab_result) {
+    const p = trace.pending_lab_result
+    const demo = p.is_demo ? ' (PHIẾU MINH HOẠ — DEMO)' : ''
+    doc.moveDown(0.3).fontSize(9).fillColor('#9a3412')
+      .text(`Đang chờ xử lý: ${p.laboratory ?? ''} — lấy mẫu ${dmy(p.sampled_at)}, kết quả ${dmy(p.resulted_at)}: KHÔNG ĐẠT${demo}. Kết quả này chưa được cập nhật vào trạng thái lô.`)
     doc.fillColor('#000')
   }
 

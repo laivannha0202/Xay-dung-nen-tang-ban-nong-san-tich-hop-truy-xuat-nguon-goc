@@ -1,13 +1,41 @@
-import { FREE_SHIPPING_FROM_VND } from './format'
+import { FREE_SHIPPING_FROM_VND, lineAmountVnd } from './format'
 import type { Cart, CartLine } from './types'
 
 export type GuestLine = Omit<CartLine, 'line_total_vnd' | 'status' | 'is_available'>
+
+/** Weighed and measured units (kg, lít) may be fractional; packs, bunches and bottles are whole. */
+export function isWholeUnit(unit: string): boolean {
+  return !['kg', 'lít', 'lit'].includes(unit.trim().toLowerCase())
+}
+
+/** Positive, in thousandths, and whole for countable units. */
+export function isValidGuestQuantity(quantity: number, unit: string): boolean {
+  if (!Number.isFinite(quantity) || quantity <= 0) return false
+  if (isWholeUnit(unit)) return Number.isInteger(quantity)
+  return Math.abs(quantity * 1000 - Math.round(quantity * 1000)) < 1e-6
+}
+
+/**
+ * Basket with `line` held at `quantity`. Zero removes the line, and anything above stock is capped
+ * to it (stock counts what the basket already holds, since the quantity is absolute). Returns null
+ * when the request is refused: negative or fractional for a countable unit, or no stock left.
+ */
+export function setGuestLineQuantity(lines: readonly GuestLine[], line: GuestLine, quantity: number): GuestLine[] | null {
+  if (quantity === 0) return lines.filter((l) => l.product_id !== line.product_id)
+  if (!isValidGuestQuantity(quantity, line.unit)) return null
+  const capped = Math.min(quantity, line.available)
+  if (capped <= 0) return null
+  const next = { ...line, quantity: capped }
+  const at = lines.findIndex((l) => l.product_id === line.product_id)
+  if (at === -1) return [...lines, next]
+  return lines.map((l, i) => (i === at ? next : l))
+}
 
 /** Logged-out baskets are estimates only. Checkout always prices live inventory. */
 export function guestCart(lines: GuestLine[]): Cart {
   let subtotal = 0
   const items = lines.map((line) => {
-    const total = Math.round(line.base_price_vnd * line.quantity)
+    const total = lineAmountVnd(line.quantity, line.base_price_vnd)
     subtotal += total
     return { ...line, status: 'ACTIVE', is_available: line.available >= line.quantity, line_total_vnd: total }
   })
@@ -28,11 +56,11 @@ function isGuestLine(value: unknown): value is GuestLine {
   const l = value as Record<string, unknown>
   return (
     typeof l.product_id === 'string' &&
-    typeof l.quantity === 'number' && Number.isFinite(l.quantity) && l.quantity > 0 &&
     typeof l.sku === 'string' &&
     typeof l.name === 'string' &&
     typeof l.slug === 'string' &&
     typeof l.unit === 'string' &&
+    typeof l.quantity === 'number' && isValidGuestQuantity(l.quantity, l.unit) &&
     typeof l.base_price_vnd === 'number' && Number.isFinite(l.base_price_vnd) &&
     typeof l.available === 'number' && Number.isFinite(l.available) &&
     (l.image === null || l.image === undefined || typeof l.image === 'string')

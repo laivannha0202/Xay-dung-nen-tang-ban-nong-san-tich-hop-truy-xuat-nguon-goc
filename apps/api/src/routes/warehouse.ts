@@ -6,9 +6,17 @@ import { errors } from '../lib/errors.js'
 import { parse } from '../lib/validate.js'
 import { quantityAllowed, roundQty } from '../services/invariants.js'
 import { audit } from '../services/pricing.js'
+import type { Tx } from '../db.js'
+import { exceedsHarvest } from '../services/stockReceipt.js'
 
 const uuid = z.string().uuid()
 const reason = z.string().trim().min(5).max(300)
+
+async function assertWithinHarvest(c: Tx, batchId: string, warehouseId: string, onHand: number) {
+  if (await exceedsHarvest(c, batchId, warehouseId, onHand)) {
+    throw errors.conflict('COUNT_EXCEEDS_HARVEST', 'Kiểm kê làm tổng số lượng lô vượt sản lượng đã thu hoạch.')
+  }
+}
 
 export async function warehouseRoutes(app: FastifyInstance) {
   app.post('/admin/stock/transfers', async (req, reply) => {
@@ -82,6 +90,7 @@ export async function warehouseRoutes(app: FastifyInstance) {
       if (body.counted_qty > 0 && (!quantityAllowed(inventory.unit, body.counted_qty) || roundQty(body.counted_qty) !== body.counted_qty)) {
         throw errors.invalid('Số kiểm kê không phù hợp với đơn vị.')
       }
+      await assertWithinHarvest(c, body.batch_id, body.warehouse_id, body.counted_qty)
       const [count] = await txq<{ id: string }>(c, `INSERT INTO stock_counts
         (batch_id, warehouse_id, on_hand_snapshot, counted_qty, reason, actor_id, on_hand_revision)
         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
@@ -112,6 +121,7 @@ export async function warehouseRoutes(app: FastifyInstance) {
       if (count.counted_qty < inventory.reserved_qty) {
         throw errors.conflict('STOCK_ALREADY_RESERVED', 'Số kiểm kê nhỏ hơn lượng giữ chỗ. Xử lý phân bổ trước khi duyệt.')
       }
+      await assertWithinHarvest(c, count.batch_id, count.warehouse_id, count.counted_qty)
       const delta = roundQty(count.counted_qty - inventory.on_hand_qty)
       if (delta !== 0) {
         await txq(c, `UPDATE inventory SET on_hand_qty=$3,updated_at=now() WHERE warehouse_id=$1 AND batch_id=$2`,

@@ -8,10 +8,16 @@ interface Line {
   id: string
   product_name: string
   reviewed: boolean
-  batches: Array<{ id: string; code: string }>
 }
 
-export function OrderActions({ orderId, status, lines }: { orderId: string; status: string; lines: Line[]; batches: string[] }) {
+export interface ComplaintOption {
+  allocation_id: string
+  batch_code: string
+  product_name: string
+  shipped_qty: number
+}
+
+export function OrderActions({ orderId, status, lines, complaintOptions }: { orderId: string; status: string; lines: Line[]; complaintOptions: ComplaintOption[] }) {
   const [tab, setTab] = useState<'none' | 'review' | 'complaint' | 'cancel'>('none')
   const [lineId, setLineId] = useState(lines[0]?.id ?? '')
   const [rating, setRating] = useState(5)
@@ -19,14 +25,12 @@ export function OrderActions({ orderId, status, lines }: { orderId: string; stat
   const [reason, setReason] = useState('')
   const [type, setType] = useState('QUALITY')
   const [description, setDescription] = useState('')
-  // CUS-11-02: a line shipped from several batches must not be pinned to one arbitrarily.
-  const [batchId, setBatchId] = useState('')
+  // A complaint is raised against one shipped lot the shopper picks; never defaulted silently.
+  const [allocationId, setAllocationId] = useState('')
   const [files, setFiles] = useState<Array<{ url: string; mime: string }>>([])
   const [uploading, setUploading] = useState(false)
   const [message, setMessage] = useState<{ text: string; tone: 'success' | 'danger' } | null>(null)
   const [busy, setBusy] = useState(false)
-
-  const batchOptions = lines.find((l) => l.id === lineId)?.batches ?? []
 
   async function upload(file: File) {
     setUploading(true)
@@ -98,20 +102,6 @@ export function OrderActions({ orderId, status, lines }: { orderId: string; stat
 
       {tab === 'complaint' && (
         <div className="space-y-2 rounded-lg border border-ink-100 bg-sand-50 p-3">
-          <label className="label" htmlFor="cl">Sản phẩm</label>
-          <select
-            id="cl"
-            className="select"
-            value={lineId}
-            onChange={(e) => {
-              setLineId(e.target.value)
-              setBatchId('')
-            }}
-          >
-            {lines.map((l) => (
-              <option key={l.id} value={l.id}>{l.product_name}</option>
-            ))}
-          </select>
           <label className="label" htmlFor="type">Loại vấn đề</label>
           <select id="type" className="select" value={type} onChange={(e) => setType(e.target.value)}>
             <option value="QUALITY">Chất lượng</option>
@@ -120,11 +110,13 @@ export function OrderActions({ orderId, status, lines }: { orderId: string; stat
             <option value="SUSPECTED_FAKE">Nghi hàng giả</option>
             <option value="OTHER">Khác</option>
           </select>
-          <label className="label" htmlFor="batch">Lô hàng liên quan</label>
-          <select id="batch" className="select" value={batchId} onChange={(e) => setBatchId(e.target.value)}>
-            <option value="">Chưa xác định</option>
-            {batchOptions.map((b) => (
-              <option key={b.id} value={b.id}>Lô {b.code}</option>
+          <label className="label" htmlFor="alloc">Lô hàng liên quan</label>
+          <select id="alloc" className="select" value={allocationId} onChange={(e) => setAllocationId(e.target.value)}>
+            <option value="" disabled>Chọn lô hàng đã giao</option>
+            {complaintOptions.map((o) => (
+              <option key={o.allocation_id} value={o.allocation_id}>
+                {o.product_name} · Lô {o.batch_code} · đã xuất {o.shipped_qty}
+              </option>
             ))}
           </select>
           <label className="label" htmlFor="desc">Mô tả</label>
@@ -152,16 +144,14 @@ export function OrderActions({ orderId, status, lines }: { orderId: string; stat
           <button
             type="button"
             className="btn-primary btn-sm"
-            disabled={busy || uploading || description.trim().length < 10}
+            disabled={busy || uploading || !allocationId || description.trim().length < 10}
             onClick={() =>
               act(
                 () =>
                   api('/me/complaints', {
                     method: 'POST',
                     body: JSON.stringify({
-                      order_id: orderId,
-                      order_line_id: lineId,
-                      batch_id: batchId || undefined,
+                      allocation_id: allocationId,
                       type,
                       description,
                       files: files.length ? files : undefined,

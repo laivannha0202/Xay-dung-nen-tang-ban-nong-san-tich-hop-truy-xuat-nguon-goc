@@ -21,6 +21,8 @@ interface Quote {
     total_vnd: number
     allocations: Array<{ batch_id: string; batch_code: string; qty: number; expiry_date: string; discount_percent: number; discount_vnd: number }>
   }>
+  gross_subtotal_vnd: number
+  batch_discount_vnd: number
   subtotal_vnd: number
   promotion_discount_vnd: number
   ship_fee_vnd: number
@@ -93,11 +95,13 @@ export function CheckoutFlow({ customerId }: { customerId: string }) {
     try {
       const q = await api<Quote>('/checkout/preview', {
         method: 'POST',
-        body: JSON.stringify({ promotion_code: code ?? null, address_id: addrId ?? addressRef.current ?? null }),
+        // `||`: a new shopper has no address yet, and "" is not a valid id.
+        body: JSON.stringify({ promotion_code: code ?? null, address_id: addrId || addressRef.current || null }),
       })
       if (own !== previewSeq.current) return null
       setQuote(q)
-      setApplied(code ?? null)
+      // A rejected code is shown with its reason but never submitted with the order.
+      setApplied(q.promotion ? code : null)
       setVoucherError(q.promotion_error?.reason ?? null)
       setError(null)
       return q
@@ -316,11 +320,6 @@ export function CheckoutFlow({ customerId }: { customerId: string }) {
     )
   }
 
-  // Near-expiry discount is what the lots allocated to this order save the shopper; the server
-  // already applied it to `subtotal_vnd`, so listed = subtotal + discount reconciles to the total.
-  const nearExpiryDiscount = quote.lines.reduce((s, l) => s + l.allocations.reduce((a, x) => a + x.discount_vnd, 0), 0)
-  const goodsListed = quote.subtotal_vnd + nearExpiryDiscount
-
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_340px] lg:items-start">
       <div className="space-y-4">
@@ -487,14 +486,18 @@ export function CheckoutFlow({ customerId }: { customerId: string }) {
         <dl className="space-y-1.5 border-t border-ink-100 pt-3 text-sm">
           <div className="flex justify-between gap-3">
             <dt className="text-ink-600">Tiền hàng theo giá niêm yết</dt>
-            <dd className="tabular-nums text-ink-900">{vnd(goodsListed)}</dd>
+            <dd className="tabular-nums text-ink-900">{vnd(quote.gross_subtotal_vnd)}</dd>
           </div>
-          {nearExpiryDiscount > 0 && (
+          {quote.batch_discount_vnd > 0 && (
             <div className="flex justify-between gap-3">
-              <dt className="text-ink-600">Giảm lô cận hạn</dt>
-              <dd className="tabular-nums font-medium text-brand-700">−{vnd(nearExpiryDiscount)}</dd>
+              <dt className="text-ink-600">Giảm giá theo lô</dt>
+              <dd className="tabular-nums font-medium text-brand-700">−{vnd(quote.batch_discount_vnd)}</dd>
             </div>
           )}
+          <div className="flex justify-between gap-3">
+            <dt className="text-ink-600">Tiền hàng sau giảm lô</dt>
+            <dd className="tabular-nums text-ink-900">{vnd(quote.subtotal_vnd)}</dd>
+          </div>
           {quote.promotion_discount_vnd > 0 && (
             <div className="flex items-center justify-between gap-3">
               <dt className="flex items-center gap-1.5 text-ink-600">

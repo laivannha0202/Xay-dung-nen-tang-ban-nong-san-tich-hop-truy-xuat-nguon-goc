@@ -91,25 +91,26 @@ describe('ADM-10-03 refunds never exceed money received', () => {
 
     const unpaid = await ctx.app.inject({
       method: 'POST', url: '/api/v1/admin/refunds', headers: await ctx.admin(),
-      payload: { order_id: orderId, amount_vnd: 1000, reason: 'Đơn chưa thu tiền' },
+      payload: { order_id: orderId, amount_vnd: 1000, reason: 'Đơn chưa thu tiền', request_key: 'gate-refund-1' },
     })
     expect(unpaid.statusCode).toBe(422)
 
-    await ctx.app.inject({ method: 'POST', url: `/api/v1/admin/orders/${orderId}/payment`, headers: await ctx.admin(), payload: {} })
+    await q(`UPDATE orders SET payment_method='BANK_TRANSFER' WHERE id=$1`, [orderId])
+    await ctx.app.inject({ method: 'POST', url: `/api/v1/admin/orders/${orderId}/payment`, headers: await ctx.admin(), payload: { reference: 'GATE-REF-1' } })
     const over = await ctx.app.inject({
       method: 'POST', url: '/api/v1/admin/refunds', headers: await ctx.admin(),
-      payload: { order_id: orderId, amount_vnd: total + 1, reason: 'Thử hoàn vượt số đã thu' },
+      payload: { order_id: orderId, amount_vnd: total + 1, reason: 'Thử hoàn vượt số đã thu', request_key: 'gate-refund-2' },
     })
     expect(over.statusCode).toBe(422)
 
     const ok = await ctx.app.inject({
       method: 'POST', url: '/api/v1/admin/refunds', headers: await ctx.admin(),
-      payload: { order_id: orderId, amount_vnd: total, reason: 'Hoàn toàn bộ đơn' },
+      payload: { order_id: orderId, amount_vnd: total, reason: 'Hoàn toàn bộ đơn', request_key: 'gate-refund-3' },
     })
     expect(ok.statusCode).toBe(201)
     const again = await ctx.app.inject({
       method: 'POST', url: '/api/v1/admin/refunds', headers: await ctx.admin(),
-      payload: { order_id: orderId, amount_vnd: 1, reason: 'Hoàn thêm lần nữa' },
+      payload: { order_id: orderId, amount_vnd: 1, reason: 'Hoàn thêm lần nữa', request_key: 'gate-refund-4' },
     })
     expect(again.statusCode).toBe(422)
   })

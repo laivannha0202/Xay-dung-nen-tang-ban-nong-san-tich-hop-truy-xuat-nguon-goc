@@ -1,7 +1,7 @@
 import Link from 'next/link'
 import { authCookie } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
-import { dateVN } from '@/lib/format'
+import { dateVN, REVIEW_STATUS } from '@/lib/format'
 import { PageHeader, EmptyState, Badge, Icon } from '@agrimarket/ui'
 import { AccountBreadcrumb } from '@/components/account-nav'
 
@@ -57,7 +57,7 @@ export default async function ReviewsPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-medium text-ink-900">{r.product_name}</span>
                 <Stars rating={r.rating} />
-                {r.status === 'HIDDEN' && <Badge tone="neutral">Đã ẩn</Badge>}
+                {r.status === 'HIDDEN' && <Badge tone="neutral">{REVIEW_STATUS.HIDDEN}</Badge>}
                 <span className="ml-auto text-xs text-ink-500 tabular-nums">{dateVN(r.created_at)}</span>
               </div>
               {r.comment && <p className="text-ink-700 whitespace-pre-line">{r.comment}</p>}

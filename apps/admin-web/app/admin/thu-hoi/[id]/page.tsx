@@ -16,6 +16,7 @@ interface Contact {
   customer_phone: string | null
   stage: string
   affected_qty: string
+  returned_qty: string
   contact_status: string
   note: string
   handled_at: string | null
@@ -23,6 +24,7 @@ interface Contact {
 
 interface Recall {
   id: string
+  affected_customer_count: number
   batch_id: string
   batch_code: string
   product_name: string
@@ -41,6 +43,8 @@ const CONTACT_STATUS = ['PENDING', 'CONTACTED', 'RESOLVED', 'REFUNDED']
 
 const STATUS_LABEL: Record<string, string> = { OPEN: 'Đang xử lý', CLOSED: 'Đã kết thúc' }
 
+const STAGE_LABEL: Record<string, string> = { PRE_SHIP: 'Chưa xuất kho', SHIPPING: 'Đang giao', DELIVERED: 'Đã giao', FAILED: 'Giao thất bại' }
+
 export default async function AdminRecallDetail({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params
   const r = await serverFetch<Recall>(`/admin/recalls/${id}`, await authCookie())
@@ -49,6 +53,7 @@ export default async function AdminRecallDetail({ params }: { params: Promise<{ 
   const affectedQty = r.contacts.reduce((s, c) => s + Number(c.affected_qty), 0)
   const done = r.contacts.filter((c) => c.contact_status === 'RESOLVED' || c.contact_status === 'REFUNDED').length
   const pendingContact = r.contacts.filter((c) => c.contact_status === 'PENDING').length
+  const affectedOrders = new Set(r.contacts.map((c) => c.order_id)).size
 
   return (
     <div className="space-y-5">
@@ -67,21 +72,21 @@ export default async function AdminRecallDetail({ params }: { params: Promise<{ 
       <Alert tone="danger">
         <p className="font-medium">Lý do thu hồi: {r.reason}</p>
         <p className="mt-0.5 text-xs">
-          Mức độ: {RECALL_SEVERITY[r.severity] ?? r.severity} · {r.contacts.length} khách đã nhận lô · lô đang bị chặn bán
+          Mức độ: {RECALL_SEVERITY[r.severity] ?? r.severity} · {r.affected_customer_count} khách bị ảnh hưởng · lô đang bị chặn bán
         </p>
       </Alert>
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <Kpi label="Khách đã nhận" value={r.contacts.length} icon="customer" tone="info" />
+        <Kpi label="Khách bị ảnh hưởng" value={r.affected_customer_count} icon="customer" tone="info" hint={`${affectedOrders} đơn · khách đếm một lần`} />
         <Kpi label="Tổng lượng ảnh hưởng" value={qty(affectedQty)} icon="products" tone="danger" />
         <Kpi label="Đã xử lý" value={done} icon="check" tone="success" hint="Đã xử lý hoặc hoàn tiền" />
         <Kpi label="Chờ liên hệ" value={pendingContact} icon="phone" tone={pendingContact ? 'warning' : 'neutral'} hint={`${r.pending_orders.length} đơn cần đổi lô`} />
       </div>
 
       <section className="card-pad">
-        <SectionHeader title="Khách đã nhận lô" hint="Bấm trạng thái để chuyển sang bước kế tiếp." action={<Badge tone="neutral">{r.contacts.length} khách</Badge>} />
+        <SectionHeader title="Đơn bị ảnh hưởng" hint="Mỗi dòng là một đơn. Bấm trạng thái để chuyển sang bước kế tiếp." action={<Badge tone="neutral">{affectedOrders} đơn · {r.affected_customer_count} khách</Badge>} />
         {r.contacts.length === 0 ? (
-          <EmptyState title="Không có khách nào đã nhận lô này" hint="Chỉ đơn đã giao hoặc đang giao mới xuất hiện ở đây." icon="customer" />
+          <EmptyState title="Không có đơn nào bị ảnh hưởng" hint="Chỉ đơn đã giao hoặc đang giao mới xuất hiện ở đây." icon="customer" />
         ) : (
           <div className="overflow-x-auto">
             <table className="table-base">
@@ -91,6 +96,7 @@ export default async function AdminRecallDetail({ params }: { params: Promise<{ 
                   <th>Khách</th>
                   <th>Giai đoạn</th>
                   <th className="text-right">Số lượng</th>
+                  <th className="text-right">Đã trả lại</th>
                   <th>Trạng thái liên hệ</th>
                   <th>Cập nhật</th>
                 </tr>
@@ -110,8 +116,9 @@ export default async function AdminRecallDetail({ params }: { params: Promise<{ 
                         {c.customer_phone && ` · ${c.customer_phone}`}
                       </p>
                     </td>
-                    <td className="text-xs text-ink-600">{c.stage === 'SHIPPING' ? 'Đang giao' : 'Đã giao'}</td>
+                    <td className="text-xs text-ink-600">{STAGE_LABEL[c.stage] ?? c.stage}</td>
                     <td className="text-right tabular-nums">{qty(c.affected_qty)}</td>
+                    <td className="text-right tabular-nums">{qty(c.returned_qty)}</td>
                     <td>
                       {r.status === 'OPEN' ? (
                         <Act

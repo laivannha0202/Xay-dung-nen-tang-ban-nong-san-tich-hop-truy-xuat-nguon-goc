@@ -29,9 +29,10 @@ const PRODUCT_LIST_SQL = `
          COALESCE((SELECT ROUND(AVG(r.rating)::numeric, 1) FROM reviews r
                     WHERE r.product_id = p.id AND r.status = 'VISIBLE'), 0) AS rating,
          (SELECT COUNT(*)::int FROM reviews r WHERE r.product_id = p.id AND r.status = 'VISIBLE') AS review_count,
-         EXISTS (SELECT 1 FROM batch_promotions bp JOIN batches b2 ON b2.id = bp.batch_id
-                  WHERE b2.product_id = p.id AND bp.status = 'ACTIVE' AND now() BETWEEN bp.starts_at AND bp.ends_at
-                    AND b2.safety_status='NORMAL' AND b2.expiry_date >= ${TODAY}) AS has_batch_promo
+         EXISTS (SELECT 1 FROM batch_promotions bp JOIN batches b ON b.id = bp.batch_id
+                  JOIN inventory i ON i.batch_id = b.id
+                  WHERE b.product_id = p.id AND bp.status = 'ACTIVE' AND now() BETWEEN bp.starts_at AND bp.ends_at
+                    AND ${SELLABLE_SQL}) AS has_batch_promo
     FROM products p
     JOIN categories c ON c.id = p.category_id
     ${AVAILABILITY_LATERAL}
@@ -277,6 +278,8 @@ export async function publicRoutes(app: FastifyInstance) {
          LEFT JOIN batch_promotions bp ON bp.batch_id = b.id AND bp.status='ACTIVE' AND now() BETWEEN bp.starts_at AND bp.ends_at
         WHERE b.product_id = $1 AND b.publication_status = 'PUBLISHED' AND b.safety_status = 'NORMAL'
           AND b.quality_status='PASS' AND b.expiry_date >= ${TODAY}
+          -- A batch with nothing left to sell must not advertise a price the shopper cannot buy at.
+          AND EXISTS (SELECT 1 FROM inventory i WHERE i.batch_id = b.id AND i.on_hand_qty - i.reserved_qty > 0)
         ORDER BY b.expiry_date`,
       [id],
     )
@@ -369,7 +372,7 @@ export async function publicRoutes(app: FastifyInstance) {
   })
 
   // ---------------- public trace (no auth) ----------------
-  const buildTrace = async (token: string, source: string, countScan = true): Promise<TracePayload> => {
+  const buildTrace = async (token: string, source: string, countScan: boolean): Promise<TracePayload> => {
     const row = await one<TraceRow>(
       `SELECT b.id, b.code, b.harvest_date::text, b.pack_date::text, b.expiry_date::text, b.harvested_qty,
               b.expiry_date < ${TODAY} AS is_expired,
@@ -416,6 +419,19 @@ export async function publicRoutes(app: FastifyInstance) {
          FROM lab_tests WHERE batch_id = $1 AND is_effective ORDER BY resulted_at DESC`,
       [row.id],
     )
+    // A FAIL filed after the effective result (or with no effective result at all) is not yet
+    // reflected in the batch's status. Surface it so a PASS on the page is not read as final.
+    const pending = await one<NonNullable<TracePayload['pending_lab_result']>>(
+      `SELECT id, laboratory, sampled_at, resulted_at, overall_result, is_demo
+         FROM lab_tests
+        WHERE batch_id = $1 AND NOT is_effective AND overall_result = 'FAIL'
+          AND (NOT EXISTS (SELECT 1 FROM lab_tests e WHERE e.batch_id = $1 AND e.is_effective)
+               -- resulted_at is a date: a same-day FAIL is newer by filing time.
+               OR (resulted_at, created_at) > (SELECT e.resulted_at, e.created_at FROM lab_tests e
+                                                WHERE e.batch_id = $1 AND e.is_effective))
+        ORDER BY resulted_at DESC, created_at DESC LIMIT 1`,
+      [row.id],
+    )
     const metrics = tests.length
       ? await q<TracePayload['lab_tests'][number]['metrics'][number]>(
           `SELECT m.metric, m.measured_value, m.unit, m.reference_limit, m.result
@@ -424,9 +440,14 @@ export async function publicRoutes(app: FastifyInstance) {
         )
       : []
     const certificates = await q<TracePayload['certificates'][number]>(
-      `SELECT type, number, issuer, valid_from, valid_until, scope
-         FROM certificates WHERE (batch_id = $1 OR farm_id = (SELECT farm_id FROM crop_seasons WHERE id = (SELECT season_id FROM batches WHERE id=$1)))
-           AND is_public AND (valid_until IS NULL OR valid_until >= ${TODAY})`,
+      // Batch-scoped certificates belong to their batch only; farm-wide ones (batch_id NULL) cover the farm's batches.
+      `SELECT c.type, c.number, c.issuer, c.valid_from, c.valid_until, c.scope
+         FROM certificates c
+        WHERE c.is_public
+          AND c.valid_from <= ${TODAY}
+          AND (c.valid_until IS NULL OR c.valid_until >= ${TODAY})
+          AND (c.batch_id = $1 OR (c.batch_id IS NULL AND c.farm_id = (
+                SELECT s.farm_id FROM batches b JOIN crop_seasons s ON s.id = b.season_id WHERE b.id = $1)))`,
       [row.id],
     )
     const alert = traceAlert(row)
@@ -455,7 +476,12 @@ export async function publicRoutes(app: FastifyInstance) {
         expected_harvest_at: row.expected_harvest_at, area_ha: row.area_ha,
       },
       timeline: logs,
-      lab_tests: tests.map((t) => ({ ...t, metrics: t.id === tests[0]!.id ? metrics : [] })),
+      lab_tests: tests.map((t) => ({
+        ...t,
+        metrics: t.id === tests[0]!.id ? metrics : [],
+        superseded: pending !== null,
+      })),
+      pending_lab_result: pending,
       certificates,
       alert,
       qr_status: row.qr_status,
@@ -463,9 +489,11 @@ export async function publicRoutes(app: FastifyInstance) {
     }
   }
 
+  // Counted by default (web page view). Pass `count=0` for re-reads that are not a fresh scan.
   app.get('/t/:token', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (req) => {
     const { token } = parse(z.object({ token: z.string().min(10).max(64) }), req.params)
-    return buildTrace(token, 'WEB')
+    const { count } = parse(z.object({ count: z.enum(['0', '1']).default('1') }), req.query ?? {})
+    return buildTrace(token, 'WEB', count === '1')
   })
 
   /** Downloadable per-batch trace report. Public payload only — no contact PII. */
@@ -483,7 +511,7 @@ export async function publicRoutes(app: FastifyInstance) {
   app.post('/public/trace/:token/scan', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (req) => {
     const { token } = parse(z.object({ token: z.string().min(10).max(64) }), req.params)
     const body = parse(z.object({ source: z.enum(['WEB', 'APP', 'OTHER']).default('APP') }), req.body ?? {})
-    return buildTrace(token, body.source)
+    return buildTrace(token, body.source, true)
   })
 
   /**

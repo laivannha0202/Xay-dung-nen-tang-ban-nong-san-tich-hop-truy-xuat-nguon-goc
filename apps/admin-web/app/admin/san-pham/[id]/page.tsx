@@ -31,7 +31,8 @@ interface Product {
     publication_status: string
     safety_status: string
     on_hand: string
-    available: string
+    sellable_qty: string
+    free_qty: string
   }>
 }
 
@@ -48,7 +49,7 @@ export default async function AdminProductDetail({ params }: { params: Promise<{
   ])
   if (!p) notFound()
 
-  const available = p.batches.reduce((sum, b) => sum + Number(b.available ?? 0), 0)
+  const available = p.batches.reduce((sum, b) => sum + Number(b.sellable_qty ?? 0), 0)
   const held = p.batches.filter((b) => b.safety_status !== 'NORMAL').length
 
   return (
@@ -126,7 +127,7 @@ export default async function AdminProductDetail({ params }: { params: Promise<{
                     </td>
                     <td className="text-xs text-ink-600">{dateVN(b.harvest_date)}</td>
                     <td className="text-xs text-ink-600">{dateVN(b.expiry_date)}</td>
-                    <td className="text-right tabular-nums">{qty(b.available)} {p.unit}</td>
+                    <td className="text-right tabular-nums">{qty(b.sellable_qty)} {p.unit}</td>
                     <td><StatusPill value={b.quality_status} label={QUALITY[b.quality_status]} /></td>
                     <td><StatusPill value={b.publication_status} label={PUBLICATION[b.publication_status]} /></td>
                     <td><StatusPill value={b.safety_status} label={SAFETY[b.safety_status]} /></td>

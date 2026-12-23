@@ -6,7 +6,7 @@ export type Route =
   | { name: 'products'; q?: string; category?: string; sort?: 'rating' | 'price_asc'; inStock?: boolean }
   | { name: 'product'; key: string }
   | { name: 'scan' }
-  | { name: 'trace'; token: string }
+  | { name: 'trace'; token: string; scanned?: boolean }
   | { name: 'checkout'; code?: string }
   | { name: 'vouchers' }
   | { name: 'orders' }

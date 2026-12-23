@@ -5,8 +5,11 @@
 export {
   vnd,
   qty,
-  discountSplit,
+  orderAmounts,
+  orderLineTotals,
   codDue,
+  REFUND_STATUS,
+  REVIEW_STATUS,
   dateVN,
   dateTimeVN,
   ORDER_STATUS,

@@ -4,7 +4,35 @@ import type { ProductDetail } from './types'
 export function productPrice(product: ProductDetail) {
   const discount = product.public_batches.reduce((max, batch) => Math.max(max, batch.discount_percent ?? 0), 0)
   const listed = product.base_price_vnd
-  return { listed, discount, from: Math.round(listed * (100 - discount) / 100) }
+  return { listed, discount, from: afterMarkdownVnd(listed, discount) }
+}
+
+/**
+ * Line amount for `qty` × unit price, in VND, half-up on the thousandth of a unit.
+ * Quantities are numeric(12,3), so `qty` is exact in thousandths: 1,005 kg × 32.500 = 32.663.
+ * `Math.round(qty * price)` on floats drifts by one dong (1.005 × 32500 = 32662.4999…).
+ */
+export function lineAmountVnd(qty: number, unitPriceVnd: number): number {
+  return Math.floor((Math.round(qty * 1000) * unitPriceVnd + 500) / 1000)
+}
+
+/** Gross amount after a batch markdown of `percent`, half-up in integer VND. */
+export function afterMarkdownVnd(grossVnd: number, percent: number): number {
+  return Math.floor((grossVnd * (100 - percent) + 50) / 100)
+}
+
+/** Refund request state as the customer sees it. */
+export const REFUND_STATUS: Record<string, string> = {
+  PENDING: 'Chờ xử lý',
+  APPROVED: 'Đã duyệt',
+  COMPLETED: 'Đã hoàn tiền',
+  REJECTED: 'Từ chối',
+}
+
+/** Customer review visibility: a hidden review was moderated away, it is not awaiting approval. */
+export const REVIEW_STATUS: Record<string, string> = {
+  VISIBLE: 'Đã hiển thị',
+  HIDDEN: 'Đã ẩn',
 }
 
 /** Money and quantity are formatted identically on the website and the app. */
@@ -17,18 +45,35 @@ export const qty = (n: number | string | null | undefined): string => {
 }
 
 /**
- * `orders.discount_vnd` is the sum of per-batch markdown and the voucher. The voucher part is
- * named on `promotion_snapshot`; the remainder is the batch promotion. Two different things, so
- * every receipt prints them on separate lines instead of one ambiguous "Giảm giá".
+ * Order money as the API states it, every part on its own line:
+ * gross (list price) − lot markdown = subtotal; subtotal − voucher + shipping = total.
+ * `discount_vnd` is the voucher alone; the lot markdown is `batch_discount_vnd`.
  */
-export function discountSplit(order: {
+export function orderAmounts(order: {
+  gross_subtotal_vnd: number | string
+  batch_discount_vnd: number | string
+  subtotal_vnd: number | string
   discount_vnd: number | string
-  promotion_snapshot?: unknown
-}): { lot_vnd: number; voucher_vnd: number } {
-  const total = Math.max(0, Math.round(Number(order.discount_vnd ?? 0)))
-  const snap = order.promotion_snapshot as { discount_vnd?: number } | null | undefined
-  const voucher = Math.min(total, Math.max(0, Math.round(Number(snap?.discount_vnd ?? 0))))
-  return { lot_vnd: total - voucher, voucher_vnd: voucher }
+  ship_fee_vnd: number | string
+  total_vnd: number | string
+}) {
+  return {
+    gross_vnd: Math.round(Number(order.gross_subtotal_vnd)),
+    lot_vnd: Math.round(Number(order.batch_discount_vnd)),
+    subtotal_vnd: Math.round(Number(order.subtotal_vnd)),
+    voucher_vnd: Math.round(Number(order.discount_vnd)),
+    ship_vnd: Math.round(Number(order.ship_fee_vnd)),
+    total_vnd: Math.round(Number(order.total_vnd)),
+  }
+}
+
+/**
+ * One order line: gross is list price × quantity; `total_vnd` is what the shopper pays for the
+ * line after lot markdown. The difference is the lot markdown on that line.
+ */
+export function orderLineTotals(line: { quantity: number | string; unit_price_vnd: number; total_vnd: number }) {
+  const gross = lineAmountVnd(Number(line.quantity), line.unit_price_vnd)
+  return { gross_vnd: gross, lot_vnd: gross - line.total_vnd, net_vnd: line.total_vnd }
 }
 
 /**

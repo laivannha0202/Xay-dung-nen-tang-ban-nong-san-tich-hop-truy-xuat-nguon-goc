@@ -135,10 +135,24 @@ export interface Voucher {
   /** What this voucher would take off the shopper's current goods total. */
   discount_vnd: number
   saved: boolean
-
 }
+
+/** GET /me/promotions. `subtotal_vnd` is the goods total eligibility is judged on (after lot markdown). */
+export interface PromotionWallet {
+  subtotal_vnd: number
+  gross_subtotal_vnd: number
+  batch_discount_vnd: number
+  /** False when the cart cannot be priced (sold out, delisted): subtotal_vnd is then 0 = unknown. */
+  priceable: boolean
+  items: Voucher[]
+}
+
 export interface Quote {
   lines: QuoteLine[]
+  /** List-price total before batch markdown. */
+  gross_subtotal_vnd: number
+  /** Batch markdown total. subtotal_vnd is net of this, before the voucher. */
+  batch_discount_vnd: number
   subtotal_vnd: number
   promotion_discount_vnd: number
   ship_fee_vnd: number
@@ -173,11 +187,30 @@ export interface OrderLine {
   product_slug?: string
   unit: string
   quantity: number
+  /** List price per unit. */
   unit_price_vnd: number
-  line_total_vnd?: number
+  /** What the line costs after lot markdown (gross = unit_price_vnd × quantity). */
+  total_vnd: number
   image?: string | null
-  allocations: Array<{ batch_code: string; batch_id: string; reserved_qty: number; shipped_qty: number }>
+  /** Live lots only: still reserved for this order, or shipped. */
+  allocations: OrderLotAllocation[]
+  /** Replaced or released lots: the trail, never offered for complaints. */
+  history_allocations?: OrderLotAllocation[]
   review?: { id: string; rating: number; comment: string | null; status: string } | null
+}
+
+export interface OrderLotAllocation {
+  id: string
+  batch_code: string
+  batch_id: string
+  expiry_date?: string
+  safety_status?: string
+  reserved_qty: number
+  shipped_qty: number
+  status: string
+  unit_price_vnd: number
+  /** Lot markdown on this lot, already taken off the line total. */
+  discount_vnd: number
 }
 
 export interface Order {
@@ -186,12 +219,26 @@ export interface Order {
   status: string
   payment_status: string
   payment_method: string
-  subtotal_vnd?: number
-  discount_vnd?: number
-  ship_fee_vnd?: number
+  /** List-price total before batch markdown. */
+  gross_subtotal_vnd: number
+  /** Batch markdown, already taken off subtotal_vnd; discount_vnd is the voucher alone. */
+  batch_discount_vnd: number
+  subtotal_vnd: number
+  /** Voucher discount only. */
+  discount_vnd: number
+  ship_fee_vnd: number
   total_vnd: number
   placed_at: string
   cancel_reason?: string | null
+  /** Shipped live allocations the customer may pick for a complaint; never pick one silently. */
+  complaint_options?: Array<{
+    allocation_id: string
+    order_line_id: string
+    batch_id: string
+    batch_code: string
+    product_name: string
+    shipped_qty: number
+  }>
   promotion_snapshot?: { code?: string; name?: string; discount_vnd?: number } | null
   address_snapshot: Record<string, string>
   lines: OrderLine[]
@@ -202,7 +249,7 @@ export interface Order {
   /** Sum of every receipt, not one arbitrary row: what COD can no longer collect. */
   payment?: { paid_vnd: number; is_paid: boolean; paid_at: string | null; method: string | null } | null
   shipment?: { carrier: string; tracking_code: string; status: string; shipped_at: string | null; delivered_at: string | null } | null
-  refunds?: Array<{ amount_vnd: number; status: string; reason: string }>
+  refunds?: Array<{ id?: string; amount_vnd: number; status: string; reason: string; kind?: string }>
 }
 
 /** Commune-level unit of the Hưng Yên delivery area (post-2025 merger). */
@@ -324,8 +371,19 @@ export interface TracePayload {
     is_effective: boolean
     /** True when the "lab test" is seeded demo data, never a document issued by a real laboratory. */
     is_demo: boolean
+    /** An effective result is overtaken by a newer FAIL still awaiting its status change (see pending_lab_result). */
+    superseded: boolean
     metrics: unknown
   }>
+  /** A FAIL filed after the effective result, or with no effective result at all. Null when none. */
+  pending_lab_result: {
+    id: string
+    laboratory: string | null
+    sampled_at: string
+    resulted_at: string | null
+    overall_result: string
+    is_demo: boolean
+  } | null
   certificates: Array<{
     type: string
     number: string

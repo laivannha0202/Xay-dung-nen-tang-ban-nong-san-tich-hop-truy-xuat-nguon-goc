@@ -32,6 +32,12 @@ export const SHIPPABLE_SQL = `
   AND b.expiry_date >= ${TODAY}
 `
 
+/**
+ * Largest order total the int money columns (orders, order_lines, allocations) can hold with
+ * headroom for sums. Quotes above it are refused instead of failing with a DB overflow.
+ */
+export const MAX_ORDER_VND = 999_999_999
+
 /** VND is integer-only on the wire and in the DB. */
 export function roundVnd(n: number): number {
   return Math.round(n)

@@ -23,7 +23,7 @@ interface Profit {
 
 interface Ops {
   ordersByStatus: Array<{ status: string; count: number; total_vnd: number }>
-  inventoryByBatch: Array<{ batch_code: string; product_name: string; expiry_date: string; quality_status: string; safety_status: string; on_hand: string; reserved: string; available: string }>
+  inventoryByBatch: Array<{ batch_code: string; product_name: string; expiry_date: string; quality_status: string; safety_status: string; unit: string; on_hand: string; reserved: string; available: string }>
   batchesByState: { active: number; near_expiry: number; expired: number; hold: number; recalled: number }
   labTests: Array<{ overall_result: string; count: number }>
   qrScans: Array<{ batch_code: string; scans: number; last_scan: string | null }>
@@ -248,7 +248,7 @@ export default async function AdminReports({ searchParams }: { searchParams: Pro
                     </td>
                     <td className="text-right tabular-nums">{qty(i.on_hand)}</td>
                     <td className="text-right tabular-nums text-ink-500">{qty(i.reserved)}</td>
-                    <td className="text-right font-medium tabular-nums text-ink-900">{qty(i.available)}</td>
+                    <td className="text-right font-medium tabular-nums text-ink-900">{qty(i.available)} {i.unit}</td>
                   </tr>
                 ))}
               </tbody>

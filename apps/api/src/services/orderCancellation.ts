@@ -24,7 +24,7 @@ export async function cancelOrder(c: Tx, id: string, actorId: string, reason: st
     [id, reason])
   const { paid, reserved } = await refundTotals(c, id)
   if (paid > reserved) {
-    await txq(c, `INSERT INTO refund_requests (order_id, amount_vnd, reason) VALUES ($1,$2,$3)`,
+    await txq(c, `INSERT INTO refund_requests (order_id, amount_vnd, reason, kind) VALUES ($1,$2,$3,'CANCEL')`,
       [id, paid - reserved, `Hủy đơn: ${reason}`])
   }
   await audit(c, actorId, 'order.cancelled', 'order', id, reason, { status: order.status }, { status: 'CANCELLED' })

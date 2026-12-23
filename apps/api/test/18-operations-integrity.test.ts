@@ -160,11 +160,11 @@ it('rejects normal payment after cancellation and serializes competing refunds a
   expect((await post(`/admin/orders/${cancelled}/payment`)).statusCode).toBe(409)
   expect((await q(`SELECT status FROM payments WHERE order_id=$1`, [cancelled]))[0]?.status).toBe('UNPAID')
 
-  const order = await place(1)
+  const order = await place(1, 'BANK_TRANSFER')
   expect((await post(`/admin/orders/${order}/payment`, { reference: 'QA-REFUND-PAYMENT' })).statusCode).toBe(200)
   const { total_vnd: total } = (await q<{ total_vnd: number }>(`SELECT total_vnd FROM orders WHERE id=$1`, [order]))[0]!
-  const refund = () => post('/admin/refunds', { order_id: order, amount_vnd: total - 1, reason: 'Kiểm tra hoàn tiền đồng thời' })
-  const concurrent = await Promise.all([refund(), refund()])
+  const refund = (key: string) => post('/admin/refunds', { order_id: order, amount_vnd: total - 1, reason: 'Kiểm tra hoàn tiền đồng thời', request_key: key })
+  const concurrent = await Promise.all([refund('concurrent-a-1'), refund('concurrent-b-1')])
   expect(concurrent.map((r) => r.statusCode).sort()).toEqual([201, 422])
   expect((await post(`/me/orders/${order}/cancel`, { reason: 'Hủy đơn đã thanh toán' }, customer)).statusCode).toBe(200)
   expect((await q(`SELECT SUM(amount_vnd) AS total FROM refund_requests WHERE order_id=$1`, [order]))[0]?.total).toBe(total)

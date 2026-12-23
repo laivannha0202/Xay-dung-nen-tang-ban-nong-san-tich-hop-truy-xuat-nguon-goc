@@ -6,11 +6,14 @@ import { parse } from '../lib/validate.js'
 import { AUTH_COOKIE, signSession, setAuthCookie, clearAuthCookie, revokeSession, requireUser, type Session } from '../lib/auth.js'
 import { AppError, errors } from '../lib/errors.js'
 
+// Optional, but if given it must be a dialable Vietnamese number (same rule as delivery addresses).
+const phone = z.string().trim().regex(/^(0\d{8,10})?$/, 'Số điện thoại không hợp lệ (VD: 0901234567)').optional()
+
 const registerSchema = z.object({
   email: z.string().trim().toLowerCase().email('Email không hợp lệ'),
   password: z.string().min(8, 'Mật khẩu tối thiểu 8 ký tự').max(72),
   name: z.string().trim().min(2, 'Vui lòng nhập họ tên').max(80),
-  phone: z.string().trim().max(20).optional(),
+  phone,
 })
 
 const loginSchema = z.object({
@@ -130,18 +133,26 @@ export async function authRoutes(app: FastifyInstance) {
   app.patch('/me', async (req) => {
     const s = await requireUser(req)
     const body = parse(
-      z.object({ name: z.string().trim().min(2).max(80).optional(), phone: z.string().trim().max(20).optional() }),
+      z.object({ name: z.string().trim().min(2).max(80).optional(), phone }),
       req.body,
     )
     // Only the fields present in the payload are written, so clearing the phone
-    // cannot silently keep the old value.
-    await q(
-      `INSERT INTO customer_profiles (user_id, name, phone) VALUES ($1,$2,$3)
-       ON CONFLICT (user_id) DO UPDATE SET
-         name = CASE WHEN $4 THEN $2 ELSE customer_profiles.name END,
-         phone = CASE WHEN $5 THEN $3 ELSE customer_profiles.phone END`,
-      [s.sub, body.name ?? null, body.phone ?? null, body.name !== undefined, body.phone !== undefined],
-    )
+    // cannot silently keep the old value. A first write must supply the name (NOT NULL); an
+    // upsert with a NULL name would fail before conflict handling, so that case is a plain update.
+    if (body.name === undefined) {
+      const updated = await q(
+        `UPDATE customer_profiles SET phone = CASE WHEN $3 THEN $2 ELSE phone END WHERE user_id=$1 RETURNING user_id`,
+        [s.sub, body.phone ?? null, body.phone !== undefined],
+      )
+      if (!updated.length) throw errors.invalid('Vui lòng nhập họ tên.')
+    } else {
+      await q(
+        `INSERT INTO customer_profiles (user_id, name, phone) VALUES ($1,$2,$3)
+         ON CONFLICT (user_id) DO UPDATE SET name = $2,
+           phone = CASE WHEN $4 THEN $3 ELSE customer_profiles.phone END`,
+        [s.sub, body.name, body.phone ?? null, body.phone !== undefined],
+      )
+    }
     return { ok: true }
   })
 

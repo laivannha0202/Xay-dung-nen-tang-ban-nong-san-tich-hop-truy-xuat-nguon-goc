@@ -3,7 +3,7 @@ import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-
 import Ionicons from '@expo/vector-icons/Ionicons'
 import { ApiError, api } from './api'
 import { dateVN, vnd } from './format'
-import type { Voucher } from './types'
+import type { PromotionWallet, Voucher } from './types'
 import type { Nav } from './nav'
 import { font, radius, space, theme } from './theme'
 import { useFetch } from './useFetch'
@@ -14,7 +14,7 @@ import { Badge, BottomSheet, Button, Card, ErrorText, SectionLabel } from './ui'
  * rest. Everything is re-read from the API, so a voucher saved on the website is here.
  */
 export function VouchersScreen({ nav }: { nav: Nav }) {
-  const wallet = useFetch<{ subtotal_vnd: number; items: Voucher[] }>(() => api('/me/promotions'), [])
+  const wallet = useFetch<PromotionWallet>(() => api('/me/promotions'), [])
   const publicList = useFetch<Voucher[]>(() => api('/promotions'), [])
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)

@@ -14,6 +14,8 @@ import { config } from '../config.js'
 
 const day = 86_400_000
 const ago = (d: number) => new Date(Date.now() - d * day)
+// Business "today" in Asia/Ho_Chi_Minh, matching the API's day boundaries.
+const VN_TODAY = `(now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date`
 
 interface Spec {
   code: string
@@ -29,15 +31,17 @@ interface Spec {
   refund?: 'PENDING' | 'APPROVED' | 'COMPLETED' | 'REJECTED'
 }
 
+// Each order is placed no earlier than the harvest of the lot it draws from: placedDays <= that lot's age
+// (see the harvest filter in main). Shipped/delivered days are never older than placedDays.
 const SPECS: Spec[] = [
   {
     code: 'AGM-2026-0101', customer: 'khach1@example.com', status: 'DELIVERED', paid: true,
-    shippedDays: 6, deliveredDays: 5, placedDays: 7, lines: [{ slug: 'cam-sanh', qty: 2 }],
+    shippedDays: 3, deliveredDays: 2, placedDays: 4, lines: [{ slug: 'cam-sanh', qty: 2 }],
     review: { line: 0, rating: 5, comment: 'Cam mọng nước, vỏ mỏng đúng như mô tả. Tem QR quét ra đúng vườn ở Khoái Châu.' },
   },
   {
     code: 'AGM-2026-0102', customer: 'khach2@example.com', status: 'COMPLETED', paid: true,
-    shippedDays: 12, deliveredDays: 9, placedDays: 14, lines: [{ slug: 'nhan-long-hung-yen', qty: 1 }],
+    shippedDays: 2, deliveredDays: 1, placedDays: 3, lines: [{ slug: 'nhan-long-hung-yen', qty: 1 }],
     complaint: {
       line: 0, type: 'DAMAGED', status: 'RESOLVED',
       description: 'Một số quả nhãn bị dập ở đáy hộp do xếp chồng khi vận chuyển.',
@@ -62,7 +66,7 @@ const SPECS: Spec[] = [
   },
 ]
 
-async function main() {
+export async function main() {
   if (config.isProd) throw new Error('Demo seed is disabled in production')
   const admin = await one<{ id: string }>(`SELECT id FROM users WHERE role='ADMIN' ORDER BY created_at LIMIT 1`)
   if (!admin) throw new Error('No ADMIN user: run the normal seed first.')
@@ -93,16 +97,18 @@ async function main() {
     const picked: Array<{ slug: string; qty: number; productId: string; name: string; sku: string; unit: string;
       price: number; batchId: string; discount: number }> = []
     for (const line of spec.lines) {
+      // The lot must already be harvested when the order is placed.
       const row = await one<{ product_id: string; name: string; sku: string; unit: string; base_price_vnd: number;
         batch_id: string; discount_percent: number | null }>(
         `SELECT p.id AS product_id, p.name, p.sku, p.unit, p.base_price_vnd, b.id AS batch_id, bp.discount_percent
            FROM products p
            JOIN batches b ON b.product_id = p.id AND b.quality_status='PASS' AND b.publication_status='PUBLISHED'
-                AND b.safety_status='NORMAL' AND b.expiry_date >= CURRENT_DATE
+                AND b.safety_status='NORMAL' AND b.expiry_date >= ${VN_TODAY}
+                AND b.harvest_date <= ${VN_TODAY} - $2::int
            JOIN inventory i ON i.batch_id=b.id AND (i.on_hand_qty - i.reserved_qty) > 0
            LEFT JOIN batch_promotions bp ON bp.batch_id=b.id AND bp.status='ACTIVE'
         WHERE p.slug=$1 ORDER BY b.harvest_date LIMIT 1`,
-        [line.slug],
+        [line.slug, spec.placedDays],
       )
       if (!row) throw new Error(`No sellable batch for ${line.slug}`)
       picked.push({
@@ -112,10 +118,12 @@ async function main() {
       })
     }
 
-    const subtotal = picked.reduce((s, l) => s + l.price * l.qty, 0)
-    const discount = picked.reduce((s, l) => s + l.discount, 0)
-    const ship = subtotal - discount >= 500_000 ? 0 : 20_000
-    const total = subtotal - discount + ship
+    // Money contract: gross = list price, batch markdown is separate, voucher discount is 0 (none applied).
+    const gross = picked.reduce((s, l) => s + l.price * l.qty, 0)
+    const batchDiscount = picked.reduce((s, l) => s + l.discount, 0)
+    const subtotal = gross - batchDiscount
+    const ship = subtotal >= 500_000 ? 0 : 20_000
+    const total = subtotal + ship
     const snapshot = JSON.stringify({
       id: customer.address_id, recipient_name: customer.recipient_name, phone: customer.phone,
       province: customer.province, district: customer.district, ward: customer.ward, street_detail: customer.street_detail,
@@ -125,10 +133,10 @@ async function main() {
       const [order] = await txq<{ id: string }>(
         c,
         `INSERT INTO orders (code, customer_id, status, payment_method, payment_status, address_snapshot,
-                             subtotal_vnd, discount_vnd, ship_fee_vnd, total_vnd, placed_at, is_demo)
-         VALUES ($1,$2,$3,'COD',$4,$5,$6,$7,$8,$9,$10,true) RETURNING id`,
+                             gross_subtotal_vnd, batch_discount_vnd, subtotal_vnd, discount_vnd, ship_fee_vnd, total_vnd, placed_at, is_demo)
+         VALUES ($1,$2,$3,'COD',$4,$5,$6,$7,$8,0,$9,$10,$11,true) RETURNING id`,
         [spec.code, customer.id, spec.status, spec.paid ? 'PAID' : 'UNPAID', snapshot,
-         subtotal, discount, ship, total, ago(spec.placedDays)],
+         gross, batchDiscount, subtotal, ship, total, ago(spec.placedDays)],
       )
       const orderId = order!.id
 
@@ -197,7 +205,7 @@ async function main() {
           c,
           `INSERT INTO shipments (order_id, carrier, tracking_code, status, shipped_at, delivered_at)
            VALUES ($1,'GHN',$2,$3,$4,$5) ON CONFLICT (order_id) DO NOTHING`,
-          [orderId, `GHN-${spec.code.split('-').at(-1)}${Math.floor(Math.random() * 90 + 10)}`,
+          [orderId, `GHN-${spec.code.split('-').at(-1)}`,
            spec.deliveredDays !== undefined ? 'DELIVERED' : 'SHIPPING',
            ago(spec.shippedDays), spec.deliveredDays !== undefined ? ago(spec.deliveredDays) : null],
         )

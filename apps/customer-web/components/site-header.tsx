@@ -27,7 +27,8 @@ function currentTab(path: string) {
 const NAV: Array<{ href: string; label: string }> = [
   { href: '/danh-muc/trai-cay', label: 'Trái cây' },
   { href: '/danh-muc/rau-cu', label: 'Rau củ' },
-  { href: '/danh-muc/gao-ngu-coc', label: 'Gạo & ngũ cốc' },
+  { href: '/danh-muc/gao-ngu-coc', label: 'Gạo' },
+  { href: '/danh-muc/ngu-coc', label: 'Ngũ cốc' },
   { href: '/danh-muc/dac-san', label: 'Đặc sản Hưng Yên' },
   { href: '/uu-dai', label: 'Ưu đãi' },
 ]

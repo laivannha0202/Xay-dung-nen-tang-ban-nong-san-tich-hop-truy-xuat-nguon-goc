@@ -200,6 +200,7 @@ describe('revenue & refunds (§9 #19)', () => {
     const batch = await batchIdByCode('LO-2026-0005')
     await setStock(batch, 50)
     const orderId = await placeOrder(1, p, batch, 2, 'rev-1')
+    await q(`UPDATE orders SET payment_method='BANK_TRANSFER' WHERE id=$1`, [orderId])
     await ctx.app.inject({ method: 'POST', url: `/api/v1/admin/orders/${orderId}/payment`, headers: admin, payload: { reference: 'CK-TEST' } })
 
     const afterPaid = await json(await ctx.app.inject({ url: '/api/v1/admin/reports/revenue', headers: admin }))
@@ -207,7 +208,7 @@ describe('revenue & refunds (§9 #19)', () => {
 
     const refund = await ctx.app.inject({
       method: 'POST', url: '/api/v1/admin/refunds', headers: admin,
-      payload: { order_id: orderId, amount_vnd: 50000, reason: 'Hoàn một phần do giao trễ' },
+      payload: { order_id: orderId, amount_vnd: 50000, reason: 'Hoàn một phần do giao trễ', request_key: 'lifecycle-refund-1' },
     })
     expect(refund.statusCode).toBe(201)
     const refundId = refund.json().id as string

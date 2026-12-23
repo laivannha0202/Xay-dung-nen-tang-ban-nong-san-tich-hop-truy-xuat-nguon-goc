@@ -62,7 +62,9 @@ export default async function AdminReviews() {
                 {r.hidden_reason ? ` · Lý do ẩn: ${r.hidden_reason}` : ''}
               </p>
               {r.comment && <p className="text-ink-700">{r.comment}</p>}
-              {r.status !== 'HIDDEN' && (
+              {r.status === 'HIDDEN' ? (
+                <Act path={`/admin/reviews/${r.id}/show`} label="Hiện lại" className="btn-secondary btn-sm" />
+              ) : (
                 <Act
                   path={`/admin/reviews/${r.id}/hide`}
                   label="Ẩn đánh giá"

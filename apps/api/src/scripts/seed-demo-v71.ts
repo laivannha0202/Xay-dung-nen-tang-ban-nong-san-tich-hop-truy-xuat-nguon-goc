@@ -14,10 +14,11 @@
  */
 import { one, pool, q } from '../db.js'
 import { config } from '../config.js'
+import { todayVN } from '../services/invariants.js'
 import { ensureFarm, type FarmKey } from './demo-farms.js'
 
-const day = 86_400_000
-const iso = (offset: number) => new Date(Date.now() + offset * day).toISOString().slice(0, 10)
+// Calendar dates in Asia/Ho_Chi_Minh, the business zone the API reports against.
+const iso = (offset: number) => todayVN(offset)
 /** Illustrative lab document for a demo lot. Flagged `is_demo`; the name itself says DEMO. */
 const DEMO_LAB = 'Phiếu minh hoạ DEMO — không phải phòng kiểm nghiệm'
 const DEMO_METRICS = [
@@ -156,7 +157,7 @@ const REVIEWS: Record<string, { rating: number; comment: string }> = {
   'le-han-quoc': { rating: 5, comment: 'Lê giòn mọng nước, quả đều.' },
 }
 
-async function main() {
+export async function main() {
   if (config.isProd) throw new Error('Demo seed is disabled in production')
   const admin = await one<{ id: string }>(`SELECT id FROM users WHERE role='ADMIN' ORDER BY created_at LIMIT 1`)
   if (!admin) throw new Error('No ADMIN user: run the normal seed first.')
@@ -218,20 +219,22 @@ async function main() {
     )
 
     const code = p.sku.replace('SP-', '')
+    // Pack/harvest day: at most a third of the shelf life ago (capped), so expiry = pack + shelf stays in the future.
+    const packOff = -Math.min(Math.floor(p.shelf / 3), 50)
     const seasonCode = `SS-DEMO-${code}`
     let season = await one<{ id: string }>(`SELECT id FROM crop_seasons WHERE code=$1`, [seasonCode])
     if (!season) {
       season = await one<{ id: string }>(
         `INSERT INTO crop_seasons (farm_id, product_id, code, variety, area_ha, sown_at, expected_harvest_at, status)
          VALUES ($1,$2,$3,$6,1,$4,$5,'HARVESTED') RETURNING id`,
-        [farmIds.get(p.farm)!, productId, seasonCode, iso(-88), iso(-11), p.name],
+        [farmIds.get(p.farm)!, productId, seasonCode, iso(-90), iso(packOff), p.name],
       )
       await q(
         `INSERT INTO cultivation_logs (season_id, activity, activity_at, performer, materials, note) VALUES
            ($1,'SOWING',$2,'Tổ kỹ thuật','Hạt/cây giống','Xuống giống theo lịch vụ'),
            ($1,'FERTILIZING',$3,'Tổ kỹ thuật','Phân hữu cơ vi sinh','Bón thúc'),
            ($1,'HARVEST',$4,'Tổ thu hoạch','Thu hoạch tay','Chọn lô đạt tiêu chuẩn bán')`,
-        [season!.id, iso(-86), iso(-58), iso(-11)],
+        [season!.id, iso(-90), iso(-70), iso(packOff)],
       )
     }
 
@@ -242,7 +245,7 @@ async function main() {
         `INSERT INTO batches (season_id, product_id, code, harvest_date, pack_date, expiry_date, harvested_qty,
                               storage_condition, quality_status, publication_status, safety_status, published_at, published_by, is_demo)
          VALUES ($1,$2,$3,$4,$4,$5,$6,$7,'PASS','PUBLISHED','NORMAL',now(),$8,true) RETURNING id`,
-        [season!.id, productId, batchCode, iso(-10), iso(Math.min(p.shelf, 300)), 120, p.batchStorage, admin.id],
+        [season!.id, productId, batchCode, iso(packOff), iso(packOff + p.shelf), 120, p.batchStorage, admin.id],
       )
       await q(
         `INSERT INTO qr_codes (batch_id, token) VALUES ($1,$2)`,
@@ -250,7 +253,7 @@ async function main() {
       )
       await q(
         `INSERT INTO inventory (warehouse_id, batch_id, on_hand_qty, reserved_qty, received_at) VALUES ($1,$2,$3,0,$4)`,
-        [warehouse.id, batch!.id, 120, iso(-10)],
+        [warehouse.id, batch!.id, 120, iso(packOff)],
       )
       await q(
         `INSERT INTO stock_movements (warehouse_id, batch_id, type, quantity, on_hand_after, reason, source_type, actor_id)
@@ -266,7 +269,7 @@ async function main() {
       )
     }
     // Same gate as the API: a sellable lot needs an effective PASS test. Ours is flagged DEMO.
-    await addDemoLabTest(batch!.id, admin.id, iso(-15), iso(-12))
+    await addDemoLabTest(batch!.id, admin.id, iso(packOff), iso(Math.min(packOff + 1, 0)))
 
     const review = REVIEWS[p.slug]
     if (review) {
@@ -278,9 +281,11 @@ async function main() {
         if (!order) {
           order = await one<{ id: string }>(
             `INSERT INTO orders (code, customer_id, status, payment_method, payment_status, address_snapshot,
-                                 subtotal_vnd, discount_vnd, ship_fee_vnd, total_vnd, placed_at, is_demo)
-             VALUES ($1,$2,'COMPLETED','COD','PAID',$3,$4,0,0,$4,now()-interval '6 days',true) RETURNING id`,
-            [orderCode, customer.id, JSON.stringify({ province: 'Tỉnh Hưng Yên', ward: 'Phường Phố Hiến', street: '12 Lý Thường Kiệt' }), p.price],
+                                 gross_subtotal_vnd, batch_discount_vnd, subtotal_vnd, discount_vnd, ship_fee_vnd, total_vnd, placed_at, is_demo)
+             VALUES ($1,$2,'COMPLETED','COD','PAID',$3,$4::int,0,$4::int,0,$5::int,$4::int+$5::int,
+                     LEAST(now(), ($6::date + time '09:00') AT TIME ZONE 'Asia/Ho_Chi_Minh'),true) RETURNING id`,
+            // Placed on the lot's pack day, never before the goods existed.
+            [orderCode, customer.id, JSON.stringify({ province: 'Tỉnh Hưng Yên', ward: 'Phường Phố Hiến', street: '12 Lý Thường Kiệt' }), p.price, p.price >= 500_000 ? 0 : 20_000, iso(packOff)],
           )
         }
         const line = await one<{ id: string }>(
@@ -288,9 +293,28 @@ async function main() {
            VALUES ($1,$2,$3,$4,$5,$6,1,$6) RETURNING id`,
           [order!.id, productId, p.name, p.sku, p.unit, p.price],
         )
+        // The sale is a real chain: the lot leaves stock and the shipment is delivered.
+        await q(
+          `INSERT INTO order_line_allocations (order_line_id, warehouse_id, batch_id, reserved_qty, shipped_qty, unit_price_vnd, discount_vnd, status)
+           VALUES ($1,$2,$3,1,1,$4,0,'ACTIVE')`,
+          [line!.id, warehouse.id, batch!.id, p.price],
+        )
+        await q(
+          `WITH stock AS (
+             UPDATE inventory SET on_hand_qty=on_hand_qty-1 WHERE warehouse_id=$1 AND batch_id=$2 RETURNING on_hand_qty)
+           INSERT INTO stock_movements (warehouse_id, batch_id, type, quantity, on_hand_after, reason, source_type, source_id, actor_id)
+           SELECT $1,$2,'OUT',1,on_hand_qty,$3,'ORDER',$4,$5 FROM stock`,
+          [warehouse.id, batch!.id, `Xuất cho đơn ${orderCode}`, order!.id, admin.id],
+        )
+        await q(
+          `INSERT INTO shipments (order_id, carrier, tracking_code, status, shipped_at, delivered_at)
+           SELECT id, 'Giao nội bộ', 'NB-' || code, 'DELIVERED', placed_at, placed_at FROM orders WHERE id=$1
+           ON CONFLICT (order_id) DO NOTHING`,
+          [order!.id],
+        )
         await q(
           `INSERT INTO reviews (customer_id, order_line_id, product_id, rating, comment, created_at, is_demo)
-           VALUES ($1,$2,$3,$4,$5,now()-interval '4 days',true)`,
+           VALUES ($1,$2,$3,$4,$5,now(),true)`,
           [customer.id, line!.id, productId, review.rating, review.comment],
         )
       }
@@ -300,7 +324,7 @@ async function main() {
   // admin order page showed "PAID" with nothing collected, and COD then looked collectable again.
   await q(
     `INSERT INTO payments (order_id, method, amount_vnd, status, paid_at, reference, recorded_by)
-     SELECT o.id, 'COD', o.total_vnd, 'PAID', o.placed_at + interval '1 day', 'PT-' || o.code, $1
+     SELECT o.id, 'COD', o.total_vnd, 'PAID', o.placed_at, 'PT-' || o.code, $1
        FROM orders o
       WHERE o.code LIKE 'AGM-DEMO-%' AND o.payment_status='PAID'
         AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.order_id=o.id)`,

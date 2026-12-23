@@ -3,7 +3,7 @@ import { STATUS_LABEL } from '@agrimarket/core'
 import { notFound } from 'next/navigation'
 import { authCookie } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
-import { vnd, qty, dateVN, dateTimeVN, ORDER_STATUS, PAYMENT_STATUS, SAFETY as SAFETY_LABEL, discountSplit, codDue } from '@/lib/format'
+import { vnd, qty, dateVN, dateTimeVN, ORDER_STATUS, PAYMENT_STATUS, SAFETY as SAFETY_LABEL, codDue } from '@/lib/format'
 import { Act, CreateForm, Field, PatchForm } from '@/components/admin-kit'
 import { ReallocateForm, RefundForm, ShipForm } from '@/components/admin-order-console'
 import { CopyButton, PrintButton } from '@/components/quick-tools'
@@ -21,6 +21,7 @@ interface Allocation {
   quality_status: string
   unit_price_vnd: number
   discount_vnd: number
+  warehouse_name: string
 }
 
 interface Order {
@@ -30,7 +31,10 @@ interface Order {
   status: string
   payment_status: string
   payment_method: string
+  gross_subtotal_vnd: number
+  batch_discount_vnd: number
   subtotal_vnd: number
+  /** Voucher discount only; lot markdown is batch_discount_vnd. */
   discount_vnd: number
   ship_fee_vnd: number
   total_vnd: number
@@ -42,12 +46,14 @@ interface Order {
   customer_name: string | null
   customer_phone: string | null
   address_snapshot: Record<string, string>
-  lines: Array<{ id: string; product_id: string; product_name: string; unit: string; quantity: string; unit_price_vnd: number; total_vnd: number; allocations: Allocation[] | null }>
+  lines: Array<{ id: string; product_id: string; product_name: string; unit: string; quantity: string; unit_price_vnd: number; total_vnd: number; allocations: Allocation[] | null; history_allocations: Allocation[] | null }>
+  delivery_note: string
+  packing_ready: boolean
   payment: { paid_vnd: number; is_paid: boolean; method: string | null; reference: string | null; paid_at: string | null } | null
-  refunds: Array<{ id: string; amount_vnd: number; status: string; reason: string; created_at: string; reference: string | null }>
+  refunds: Array<{ id: string; kind: 'COMPENSATION' | 'RETURN'; return_id: string | null; amount_vnd: number; shipping_vnd: number; status: string; reason: string; created_at: string; reference: string | null }>
   late_transfers: Array<{ id: string; amount_vnd: number; reference: string; received_at: string; refunded_at: string | null; refund_reference: string | null }>
   shipment: { carrier: string; tracking_code: string; courier_name: string; status: string; delivered_at: string | null } | null
-  returns: Array<{ id: string; allocation_id: string; product_name: string; batch_code: string; warehouse_name: string; quantity: number; unit: string; status: string; reason: string; received_at: string; disposal_reason: string | null }>
+  returns: Array<{ id: string; allocation_id: string; product_name: string; batch_code: string; warehouse_name: string; quantity: number; unit: string; status: string; reason: string; received_at: string; disposal_reason: string | null; refund_id: string | null; refundable_vnd: number }>
   movements: Array<{ id: string; type: string; quantity: string; on_hand_after: string; batch_code: string; occurred_at: string }>
   audit: Array<{ id: string; action: string; note: string; actor_email: string | null; created_at: string }>
 }
@@ -101,7 +107,12 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
     .filter((r) => ['PENDING', 'APPROVED', 'COMPLETED'].includes(r.status))
     .reduce((s, r) => s + r.amount_vnd, 0)
   const maxRefund = Math.max(0, (o.payment?.paid_vnd ?? 0) - refundedOrPending)
-  const split = discountSplit(o)
+  const shippingRefunded = o.refunds.some((r) => r.shipping_vnd > 0 && r.status !== 'REJECTED')
+  const shipBlock = o.payment_status === 'REFUNDED'
+    ? 'Đơn đã hoàn đủ tiền — không thể xuất kho.'
+    : o.payment_status === 'UNPAID' && o.payment_method === 'BANK_TRANSFER'
+      ? 'Chưa xác nhận chuyển khoản — xác nhận thanh toán trước khi xuất kho.'
+      : null
   const cod = codDue({ ...o, paid_vnd: o.payment?.paid_vnd ?? 0 })
   const promotionHint =
     o.promotion_snapshot?.name ??
@@ -155,25 +166,41 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Kpi label="Tổng thanh toán" value={vnd(o.total_vnd)} icon="payment" tone="brand" hint={o.payment_method === 'COD' ? 'Thu khi nhận hàng' : 'Chuyển khoản'} />
-        <Kpi label="Tiền hàng (giá gốc)" value={vnd(o.subtotal_vnd)} icon="cart" tone="neutral" hint={`${o.lines.length} sản phẩm`} />
+        <Kpi label="Tiền hàng (giá gốc)" value={vnd(o.gross_subtotal_vnd)} icon="cart" tone="neutral" hint={`${o.lines.length} sản phẩm`} />
         <Kpi label="Phí giao" value={vnd(o.ship_fee_vnd)} icon="truck" tone="info" hint={o.shipment ? `${o.shipment.carrier || 'Chưa rõ ĐVVC'} · ${o.shipment.status}` : 'Chưa tạo vận đơn'} />
-        <Kpi label="Giảm giá" value={o.discount_vnd > 0 ? `−${vnd(o.discount_vnd)}` : vnd(0)} icon="promotion" tone={o.discount_vnd > 0 ? 'success' : 'neutral'} hint={promotionHint} />
+        <Kpi label="Giảm giá" value={o.batch_discount_vnd + o.discount_vnd > 0 ? `−${vnd(o.batch_discount_vnd + o.discount_vnd)}` : vnd(0)} icon="promotion" tone={o.discount_vnd + o.batch_discount_vnd > 0 ? 'success' : 'neutral'} hint={promotionHint} />
       </div>
 
       <section className="card-pad sticky bottom-3 z-20 flex flex-wrap items-center gap-2 shadow-sm">
         {nextActions.map((a) => (
           <Act key={a.path} path={`/admin/orders/${o.id}/${a.path}`} label={a.label} className="btn-primary" promptLabel={a.path === 'retry_delivery' ? 'Lý do giao lại (xác nhận hàng vẫn đang vận chuyển)' : undefined} promptField="note" />
         ))}
-        {o.status === 'PREPARING' && !o.needs_reallocation && <ShipForm orderId={o.id} carriers={carriers ?? []} />}
+        {o.status === 'PREPARING' && !o.needs_reallocation && (shipBlock ? (
+          <p className="hint">{shipBlock}</p>
+        ) : o.packing_ready ? (
+          <ShipForm orderId={o.id} carriers={carriers ?? []} />
+        ) : (
+          <p className="hint">Chưa đóng gói đủ: còn dòng chưa có lô hợp lệ đủ số lượng.</p>
+        ))}
         {['PENDING', 'CONFIRMED', 'PREPARING'].includes(o.status) && (
           <Act path={`/admin/orders/${o.id}/cancel`} label="Hủy đơn" className="btn-ghost text-rose-700" promptLabel="Lý do hủy đơn" />
         )}
-        {o.payment_status === 'UNPAID' && !['CANCELLED', 'DELIVERY_FAILED'].includes(o.status) && (
+        {o.payment_status === 'UNPAID' && o.payment_method === 'BANK_TRANSFER' && !['CANCELLED', 'DELIVERY_FAILED'].includes(o.status) && (
           <Act
             path={`/admin/orders/${o.id}/payment`}
-            label="Xác nhận đã thanh toán"
+            label="Xác nhận đã chuyển khoản"
             className="btn-secondary"
-            promptLabel="Mã giao dịch / tham chiếu chuyển khoản (có thể để trống):"
+            promptLabel="Mã tham chiếu chuyển khoản (bắt buộc):"
+            promptField="reference"
+            promptMinLength={1}
+          />
+        )}
+        {o.payment_status === 'UNPAID' && o.payment_method === 'COD' && ['DELIVERED', 'COMPLETED'].includes(o.status) && (
+          <Act
+            path={`/admin/orders/${o.id}/payment`}
+            label="Xác nhận đã thu tiền COD"
+            className="btn-secondary"
+            promptLabel="Mã tham chiếu thu tiền COD (có thể để trống):"
             promptField="reference"
             promptMinLength={0}
           />
@@ -220,6 +247,8 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
                         {a.batch_code}
                       </Link>
                       <span className="text-ink-500">
+                        {' · '}
+                        {a.warehouse_name}
                         {' · giữ '}
                         {qty(a.reserved_qty)}
                         {' · xuất '}
@@ -235,6 +264,17 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
                     </div>
                   ))}
                   {(l.allocations ?? []).length === 0 && <span className="text-ink-400">Chưa phân bổ lô</span>}
+                  {(l.history_allocations ?? []).length > 0 && (
+                    <div className="mt-1 border-t border-ink-100 pt-1 text-ink-500">
+                      <p className="font-medium">Lịch sử lô đã rời đơn</p>
+                      {(l.history_allocations ?? []).map((a) => (
+                        <div key={a.id} className="py-0.5">
+                          <span className="font-mono">{a.batch_code}</span>
+                          {` · ${STATUS_LABEL[a.status] ?? a.status} · đã xuất ${qty(a.shipped_qty)}`}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </td>
               </tr>
             ))}
@@ -284,7 +324,7 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
           <p className="text-ink-600">
             {[addr.street_detail, addr.ward, addr.district, addr.province].filter(Boolean).join(', ')}
           </p>
-          {addr.note && <p className="mt-1 whitespace-pre-wrap wrap-anywhere text-ink-800">Ghi chú của khách: {addr.note}</p>}
+          {o.delivery_note && <p className="mt-1 whitespace-pre-wrap wrap-anywhere text-ink-800">Ghi chú giao hàng: {o.delivery_note}</p>}
           {o.note && o.note !== addr.note && <p className="mt-1 text-ink-600">Ghi chú: {o.note}</p>}
           <div className="mt-3 border-t border-ink-100 pt-3">
             <PatchForm
@@ -307,18 +347,18 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
           <dl className="space-y-1">
             <div className="flex justify-between">
               <dt className="text-ink-500">Tiền hàng</dt>
-              <dd className="tabular-nums">{vnd(o.subtotal_vnd)}</dd>
+              <dd className="tabular-nums">{vnd(o.gross_subtotal_vnd)}</dd>
             </div>
-            {split.lot_vnd > 0 && (
+            {o.batch_discount_vnd > 0 && (
               <div className="flex justify-between">
                 <dt className="text-ink-500">Giảm giá theo lô</dt>
-                <dd className="tabular-nums">−{vnd(split.lot_vnd)}</dd>
+                <dd className="tabular-nums">−{vnd(o.batch_discount_vnd)}</dd>
               </div>
             )}
-            {split.voucher_vnd > 0 && (
+            {o.discount_vnd > 0 && (
               <div className="flex justify-between">
                 <dt className="text-ink-500">Voucher {o.promotion_snapshot?.code ?? ''}</dt>
-                <dd className="tabular-nums">−{vnd(split.voucher_vnd)}</dd>
+                <dd className="tabular-nums">−{vnd(o.discount_vnd)}</dd>
               </div>
             )}
             <div className="flex justify-between">
@@ -352,6 +392,7 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
               {o.refunds.map((r) => (
                 <li key={r.id} className="flex flex-wrap items-center gap-2">
                   <span className="font-medium tabular-nums">{vnd(r.amount_vnd)}</span>
+                  <span className="text-ink-600">{r.kind === 'RETURN' ? 'Trả hàng' : 'Bồi thường'}{r.shipping_vnd > 0 ? ' · gồm phí ship' : ''}</span>
                   <StatusPill value={r.status} />
                   <span className="text-ink-600">{r.reason}</span>
                   {r.reference && <span className="text-ink-600">Mã giao dịch {r.reference}</span>}
@@ -369,7 +410,13 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
           )}
           {o.payment_status !== 'UNPAID' && maxRefund > 0 && (
             <div className="mt-3 border-t border-ink-100 pt-3">
-              <RefundForm orderId={o.id} maxAmount={maxRefund} />
+              <RefundForm
+                orderId={o.id}
+                maxAmount={maxRefund}
+                returns={o.returns.map((r) => ({ id: r.id, product_name: r.product_name, batch_code: r.batch_code, quantity: String(r.quantity), refund_id: r.refund_id, refundable_vnd: r.refundable_vnd }))}
+                shippingFee={o.ship_fee_vnd}
+                shippingRefundable={!shippingRefunded && o.ship_fee_vnd > 0}
+              />
             </div>
           )}
         </section>

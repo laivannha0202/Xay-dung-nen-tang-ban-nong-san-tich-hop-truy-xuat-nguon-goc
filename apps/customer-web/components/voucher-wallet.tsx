@@ -6,13 +6,7 @@ import { api, ApiFailure } from '@/lib/api'
 import { vnd } from '@/lib/format'
 import { EmptyState, SectionHeader } from '@agrimarket/ui'
 import { VoucherCard } from '@/components/voucher-card'
-import { useCart } from '@/components/cart-provider'
-import type { Voucher } from '@agrimarket/core'
-
-interface WalletPayload {
-  subtotal_vnd: number
-  items: Voucher[]
-}
+import type { PromotionWallet } from '@agrimarket/core'
 
 const GROUPS: Array<{ key: 'usable' | 'short' | 'done'; title: string; hint: string }> = [
   { key: 'usable', title: 'Có thể sử dụng', hint: 'Đủ điều kiện với giỏ hàng hiện tại của bạn.' },
@@ -22,14 +16,13 @@ const GROUPS: Array<{ key: 'usable' | 'short' | 'done'; title: string; hint: str
 
 /** Wallet is server-owned: saving is a row in the API, so web and app see the same list. */
 export function VoucherWallet() {
-  const { cart } = useCart()
-  const [data, setData] = useState<WalletPayload | null>(null)
+  const [data, setData] = useState<PromotionWallet | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
 
   async function load() {
     try {
-      setData(await api<WalletPayload>('/me/promotions'))
+      setData(await api<PromotionWallet>('/me/promotions'))
       setError(null)
     } catch (e) {
       setError(e instanceof ApiFailure ? e.payload.message : 'Không tải được ví voucher.')
@@ -73,7 +66,7 @@ export function VoucherWallet() {
     <div className="space-y-6">
       <p className="text-sm text-ink-600">
         {items.length} voucher đã lưu
-        {cart && cart.item_count > 0 && ` · giỏ hàng hiện tại ${vnd(cart.subtotal_vnd)}`}
+        {data?.priceable && data.subtotal_vnd > 0 && ` · giỏ hàng hiện tại ${vnd(data.subtotal_vnd)} (sau giảm lô)`}
       </p>
       {GROUPS.map((g) => {
         const list = buckets[g.key]

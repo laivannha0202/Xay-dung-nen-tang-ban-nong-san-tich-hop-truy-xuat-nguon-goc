@@ -7,10 +7,11 @@
  */
 import { one, pool, q } from '../db.js'
 import { config } from '../config.js'
+import { todayVN } from '../services/invariants.js'
 import { ensureFarm, type FarmKey } from './demo-farms.js'
 
-const day = 86_400_000
-const iso = (offsetDays: number) => new Date(Date.now() + offsetDays * day).toISOString().slice(0, 10)
+// Calendar dates in Asia/Ho_Chi_Minh, the business zone the API reports against.
+const iso = (offsetDays: number) => todayVN(offsetDays)
 
 interface DemoProduct {
   slug: string
@@ -49,7 +50,7 @@ const PRODUCTS: DemoProduct[] = [
   { slug: 'xa-lach-romaine', sku: 'SP-XALACH', name: 'Xà lách Romaine', cat: 'rau-cu', price: 26_000, unit: 'kg', shelf: 5,
     farm: 'hy', desc: 'Xà lách Romaine giòn, lá xanh đậm, trồng trong nhà màng, thu hoạch sáng sớm.',
     storage: 'Bảo quản 4°C, dùng trong 4 ngày.', origin: 'Nhà màng Khoái Châu, Hưng Yên.' },
-  { slug: 'gao-nep-cai-hoa-vang', sku: 'SP-GAONEP', name: 'Gạo nếp cái hoa vàng', cat: 'gao-ngu-coc', price: 95_000, unit: 'kg', shelf: 150,
+  { slug: 'gao-nep-cai-hoa-vang', sku: 'SP-GAONEP', name: 'Gạo nếp cái hoa vàng', cat: 'gao-ngu-coc', price: 37_000, unit: 'kg', shelf: 150,
     farm: 'hy', desc: 'Nếp cái hoa vàng hạt tròn, cơm nếp dẻo thơm, hợp nấu xôi và làm bánh truyền thống.',
     storage: 'Nơi khô ráo, đậy kín sau khi mở bao.', origin: 'Hưng Yên.' },
   { slug: 'thanh-long-ruot-do', sku: 'SP-THANHLONG', name: 'Thanh long ruột đỏ', cat: 'trai-cay', price: 38_000, unit: 'kg', shelf: 12,
@@ -78,7 +79,7 @@ const METRICS = [
   { metric: 'Vi sinh vật E.coli', value: 'Không phát hiện', unit: 'CFU/g', limit: '≤ 10', result: 'PASS' },
 ]
 
-async function main() {
+export async function main() {
   if (config.isProd) throw new Error('Demo seed is disabled in production')
   const admin = await one<{ id: string }>(`SELECT id FROM users WHERE role='ADMIN' ORDER BY created_at LIMIT 1`)
   if (!admin) throw new Error('No ADMIN user: run the normal seed first.')
@@ -143,20 +144,22 @@ async function main() {
     // Only rows keyed by this seeder's own slugs are demo data — never blanket-flag a catalogue.
     await q(`UPDATE products SET is_demo=true WHERE id=$1`, [product!.id])
 
+    // Pack/harvest day: at most a third of the shelf life ago (capped), so expiry = pack + shelf stays in the future.
+    const packOff = -Math.min(Math.floor(p.shelf / 3), 50)
     const seasonCode = `SS-DEMO-${p.sku.replace('SP-', '')}`
     let season = await one<{ id: string }>(`SELECT id FROM crop_seasons WHERE code=$1`, [seasonCode])
     if (!season) {
       season = await one<{ id: string }>(
         `INSERT INTO crop_seasons (farm_id, product_id, code, variety, area_ha, sown_at, expected_harvest_at, status)
          VALUES ($1,$2,$3,$6,1,$4,$5,'HARVESTED') RETURNING id`,
-        [farmIds.get(p.farm)!, product!.id, seasonCode, iso(-88), iso(-11), p.name],
+        [farmIds.get(p.farm)!, product!.id, seasonCode, iso(-90), iso(packOff), p.name],
       )
       await q(
         `INSERT INTO cultivation_logs (season_id, activity, activity_at, performer, materials, note) VALUES
            ($1,'SOWING',$2,'Tổ kỹ thuật','Hạt/cây giống','Xuống giống theo lịch vụ'),
            ($1,'FERTILIZING',$3,'Tổ kỹ thuật','Phân hữu cơ vi sinh','Bón thúc'),
            ($1,'HARVEST',$4,'Tổ thu hoạch','Thu hoạch tay','Chọn lô đạt tiêu chuẩn bán')`,
-        [season!.id, iso(-86), iso(-58), iso(-11)],
+        [season!.id, iso(-90), iso(-70), iso(packOff)],
       )
     }
 
@@ -170,12 +173,13 @@ async function main() {
         `INSERT INTO batches (season_id, product_id, code, harvest_date, pack_date, expiry_date, harvested_qty,
                               storage_condition, quality_status, publication_status, safety_status, published_at, published_by, is_demo)
          VALUES ($1,$2,$3,$4,$4,$5,$6,'Bảo quản mát 8–12°C','PASS','PUBLISHED','NORMAL',now(),$7,true) RETURNING id`,
-        [season!.id, product!.id, batchCode, iso(-10), iso(Math.min(p.shelf, 300)), 150, admin!.id],
+        [season!.id, product!.id, batchCode, iso(packOff), iso(packOff + p.shelf), 150, admin!.id],
       )
+      // Sampled on the pack day, resulted the next day but never after today.
       const test = await one<{ id: string }>(
         `INSERT INTO lab_tests (batch_id, laboratory, sampled_at, resulted_at, overall_result, is_effective, confirmed_by, confirmed_at, is_demo)
          VALUES ($1,'Phiếu minh hoạ DEMO — không phải phòng kiểm nghiệm',$2,$3,'PASS',true,$4,now(),true) RETURNING id`,
-        [batch!.id, iso(-15), iso(-12), admin!.id],
+        [batch!.id, iso(packOff), iso(Math.min(packOff + 1, 0)), admin!.id],
       )
       for (const m of METRICS) {
         await q(
@@ -193,7 +197,7 @@ async function main() {
       await q(`INSERT INTO qr_codes (batch_id, token) VALUES ($1,$2)`, [batch!.id, `demo-lo-${p.slug}`])
       await q(
         `INSERT INTO inventory (warehouse_id, batch_id, on_hand_qty, reserved_qty, received_at) VALUES ($1,$2,$3,0,$4)`,
-        [warehouse!.id, batch!.id, 150, iso(-10)],
+        [warehouse!.id, batch!.id, 150, iso(packOff)],
       )
       await q(
         `INSERT INTO stock_movements (warehouse_id, batch_id, type, quantity, on_hand_after, reason, source_type, actor_id)
