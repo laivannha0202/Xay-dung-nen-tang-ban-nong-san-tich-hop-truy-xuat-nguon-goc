@@ -3,7 +3,8 @@ import { notFound, redirect } from 'next/navigation'
 import { authCookie, currentCustomer } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
 import { vnd, qty, dateTimeVN, ORDER_STATUS, PAYMENT_STATUS, PAYMENT_METHOD, orderAmounts } from '@/lib/format'
-import { Icon, StatusPill, SectionHeader, Alert } from '@agrimarket/ui'
+import { Icon, StatusPill, SectionHeader } from '@agrimarket/ui'
+import { PaymentInstructions, type PaymentInstructionsData } from '@/components/payment-instructions'
 
 interface Order {
   id: string
@@ -19,6 +20,7 @@ interface Order {
   total_vnd: number
   placed_at: string
   address_snapshot: Record<string, string>
+  payment_instructions: PaymentInstructionsData | null
   lines: Array<{
     id: string
     product_name: string
@@ -111,11 +113,9 @@ export default async function OrderSuccessPage({ params }: { params: Promise<{ i
           </div>
         </div>
 
-        {order.payment_method === 'BANK_TRANSFER' && order.payment_status === 'UNPAID' && (
+        {order.payment_instructions && order.payment_status === 'UNPAID' && (
           <div className="mt-3">
-            <Alert tone="warning">
-              Đơn chuyển khoản được xác nhận thủ công. Nội dung chuyển khoản ghi mã đơn {order.code}.
-            </Alert>
+            <PaymentInstructions data={order.payment_instructions} />
           </div>
         )}
       </section>

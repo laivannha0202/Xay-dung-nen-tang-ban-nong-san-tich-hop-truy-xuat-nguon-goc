@@ -403,6 +403,12 @@ async function main() {
   )
 
   await q(`INSERT INTO settings (key, value) VALUES ('allocation_strategy','FIFO') ON CONFLICT (key) DO UPDATE SET value=excluded.value`)
+  // Obviously fake receiving account so the transfer flow can be demonstrated; the owner replaces it
+  // under Cài đặt before selling.
+  await q(`INSERT INTO settings (key, value) VALUES
+      ('bank_name','NGÂN HÀNG MẪU (DEMO)'), ('bank_account_number','0000000000'),
+      ('bank_account_name','TAI KHOAN MAU - KHONG CHUYEN TIEN')
+    ON CONFLICT (key) DO UPDATE SET value=excluded.value`)
 
   // ---- Orders ----
   const addr1 = (await q<{ id: string; recipient_name: string; phone: string; province: string; district: string; ward: string; street_detail: string }>(

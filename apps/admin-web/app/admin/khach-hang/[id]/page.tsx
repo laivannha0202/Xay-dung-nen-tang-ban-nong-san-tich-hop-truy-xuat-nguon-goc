@@ -1,6 +1,7 @@
 import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { PageHeader, Kpi, StatusPill, EmptyState, SectionHeader, Badge } from '@agrimarket/ui'
+import { ResetPasswordButton } from '@/components/reset-password-button'
 import { authCookie } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
 import { vnd, dateVN, dateTimeVN, ORDER_STATUS, PAYMENT_STATUS } from '@/lib/format'
@@ -12,6 +13,8 @@ interface Detail {
   created_at: string
   name: string | null
   phone: string | null
+  order_count: number
+  spent_vnd: number
   orders: Array<{ id: string; code: string; status: string; payment_status: string; total_vnd: number; placed_at: string }>
   addresses: Array<{ id: string; recipient_name: string; phone: string; street_detail: string; ward: string; ward_name?: string | null; district: string | null; province: string; is_default: boolean }>
 }
@@ -22,9 +25,6 @@ export default async function AdminCustomerDetail({ params }: { params: Promise<
   const { id } = await params
   const c = await serverFetch<Detail>(`/admin/customers/${id}`, await authCookie())
   if (!c) notFound()
-  const spent = c.orders
-    .filter((o) => o.payment_status !== 'UNPAID')
-    .reduce((s, o) => s + o.total_vnd, 0)
   const openOrders = c.orders.filter((o) => o.status !== 'COMPLETED' && o.status !== 'CANCELLED').length
 
   return (
@@ -38,18 +38,23 @@ export default async function AdminCustomerDetail({ params }: { params: Promise<
             {c.phone && ` · ${c.phone}`} · tham gia {dateVN(c.created_at)}
           </>
         }
-        actions={<StatusPill value={c.status} label={STATUS_LABEL[c.status] ?? c.status} />}
+        actions={
+          <>
+            <StatusPill value={c.status} label={STATUS_LABEL[c.status] ?? c.status} />
+            <ResetPasswordButton customerId={c.id} />
+          </>
+        }
       />
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <Kpi label="Số đơn" value={c.orders.length} icon="orders" tone="info" hint={openOrders ? `${openOrders} đơn chưa hoàn tất` : 'Không có đơn đang mở'} />
-        <Kpi label="Tổng đã thanh toán" value={vnd(spent)} icon="payment" tone="brand" hint="Không tính đơn chưa thanh toán" />
+        <Kpi label="Số đơn" value={c.order_count} icon="orders" tone="info" hint={openOrders ? `${openOrders} đơn chưa hoàn tất` : 'Không có đơn đang mở'} />
+        <Kpi label="Tổng đã thanh toán" value={vnd(c.spent_vnd)} icon="payment" tone="brand" />
         <Kpi label="Địa chỉ giao hàng" value={c.addresses.length} icon="pin" tone="neutral" />
         <Kpi label="Tham gia" value={dateVN(c.created_at)} icon="customer" tone="neutral" />
       </div>
 
       <section>
-        <SectionHeader title="Đơn hàng" hint={`${c.orders.length} đơn`} />
+        <SectionHeader title="Đơn hàng" hint={`${c.order_count} đơn`} />
         {c.orders.length === 0 ? (
           <EmptyState title="Chưa có đơn" hint="Khách chưa đặt đơn nào." icon="orders" />
         ) : (

@@ -73,9 +73,10 @@ export async function authRoutes(app: FastifyInstance) {
     await throttle(body.email)
     const user = await one<{
       id: string; email: string; password_hash: string; role: Session['role']; status: string
-      token_version: number; name: string | null
+      token_version: number; name: string | null; temporary: boolean
     }>(
-      `SELECT u.id, u.email, u.password_hash, u.role, u.status, u.token_version, p.name
+      `SELECT u.id, u.email, u.password_hash, u.role, u.status, u.token_version, p.name,
+              u.temp_password_expires_at IS NOT NULL AS temporary
          FROM users u LEFT JOIN customer_profiles p ON p.user_id = u.id
         WHERE lower(u.email) = $1`,
       [body.email],
@@ -92,6 +93,11 @@ export async function authRoutes(app: FastifyInstance) {
     if (user.status !== 'ACTIVE') {
       throw new AppError(403, 'ACCOUNT_LOCKED', 'Tài khoản đã bị khóa. Vui lòng liên hệ bộ phận hỗ trợ.')
     }
+    // A temporary password signs in exactly once; the single UPDATE makes parallel tries lose.
+    if (user.temporary && !(await q(`UPDATE users SET temp_password_expires_at='epoch'
+        WHERE id=$1 AND temp_password_expires_at > now() RETURNING id`, [user.id])).length) {
+      throw new AppError(401, 'TEMP_PASSWORD_EXPIRED', 'Mật khẩu tạm đã dùng hoặc hết hạn. Liên hệ cửa hàng để được cấp lại.')
+    }
     await q(`UPDATE login_attempts SET success = true WHERE id = (SELECT max(id) FROM login_attempts WHERE lower(email)=$1 AND success=false)`, [body.email])
     const session: Session = {
       sub: user.id,
@@ -102,7 +108,7 @@ export async function authRoutes(app: FastifyInstance) {
     }
     const token = await signSession(session)
     setAuthCookie(reply, token)
-    return { token, user: publicUser(session) }
+    return { token, user: publicUser(session), must_change_password: user.temporary }
   })
 
   app.post('/auth/logout', async (req, reply) => {
@@ -175,7 +181,8 @@ export async function authRoutes(app: FastifyInstance) {
     }
     const hash = await hashPassword(body.new_password)
     // token_version bump invalidates every other device's session.
-    await q(`UPDATE users SET password_hash = $2, token_version = token_version + 1 WHERE id = $1`, [s.sub, hash])
+    await q(`UPDATE users SET password_hash = $2, token_version = token_version + 1, temp_password_expires_at = NULL
+      WHERE id = $1`, [s.sub, hash])
     const token = await signSession({ ...s, tv: s.tv + 1 })
     setAuthCookie(reply, token)
     return { ok: true, token }

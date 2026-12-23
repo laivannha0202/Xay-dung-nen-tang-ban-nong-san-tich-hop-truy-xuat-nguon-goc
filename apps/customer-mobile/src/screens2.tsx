@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import {
   KeyboardAvoidingView,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -16,6 +17,7 @@ import { useFetch } from './useFetch'
 import { radius, space, theme, font } from './theme'
 import { extractToken, type Nav, type Route } from './nav'
 import { Button, Card, ErrorText, Field } from './ui'
+import { StoreInfoCard, useStoreInfo } from './shop'
 
 export function ScanScreen({ nav }: { nav: Nav }) {
   const [permission, requestPermission] = useCameraPermissions()
@@ -118,6 +120,8 @@ interface OrderList {
 
 export function AccountScreen({ nav }: { nav: Nav }) {
   const { user, login, register, logout } = useAuth()
+  const { data: store } = useStoreInfo()
+  const hotline = store?.store.hotline ?? ''
   // Counts come from the same endpoints the lists use, so the tiles never drift from the screens.
   const { data: counts } = useFetch<{ orders: number; reviews: number; complaints: number }>(
     async () => {
@@ -148,8 +152,8 @@ export function AccountScreen({ nav }: { nav: Nav }) {
     setError(null)
     setFieldErrors({})
     try {
-      if (mode === 'login') await login(form.email, form.password)
-      else await register(form)
+      if (mode === 'register') await register(form)
+      else if (await login(form.email, form.password)) nav.push({ name: 'security' })
     } catch (e) {
       if (e instanceof ApiError && e.fieldErrors) setFieldErrors(e.fieldErrors)
       setError((e as Error).message)
@@ -207,6 +211,8 @@ export function AccountScreen({ nav }: { nav: Nav }) {
             </Pressable>
           ))}
         </Card>
+
+        <StoreInfoCard info={store} />
 
         <View style={s.logout}>
           <Button label="Đăng xuất" icon="log-out-outline" variant="secondary" onPress={() => void logout()} />
@@ -273,9 +279,22 @@ export function AccountScreen({ nav }: { nav: Nav }) {
           <ErrorText message={error} />
           <Button label={mode === 'login' ? 'Đăng nhập' : 'Đăng ký'} onPress={() => void submit()} busy={busy} />
         </Card>
+        {mode === 'login' && (
+          <View style={s.forgot}>
+            <Text style={s.muted}>Quên mật khẩu?</Text>
+            {hotline ? (
+              <Pressable accessibilityRole="link" onPress={() => void Linking.openURL(`tel:${hotline}`)}>
+                <Text style={s.link}>Gọi hotline {hotline} để được cấp lại mật khẩu</Text>
+              </Pressable>
+            ) : (
+              <Text style={s.muted}>Liên hệ AgriMarket để được cấp lại mật khẩu.</Text>
+            )}
+          </View>
+        )}
         <Pressable accessibilityRole="button" onPress={() => setMode(mode === 'login' ? 'register' : 'login')} style={s.sample}>
           <Text style={s.link}>{mode === 'login' ? 'Chưa có tài khoản? Đăng ký' : 'Đã có tài khoản? Đăng nhập'}</Text>
         </Pressable>
+        <StoreInfoCard info={store} />
       </ScrollView>
     </KeyboardAvoidingView>
   )
@@ -291,6 +310,7 @@ const s = StyleSheet.create({
   cardTitle: { fontSize: 15, fontWeight: '600', fontFamily: font[600], color: theme.text },
   link: { color: theme.leafDark, fontSize: 14, fontWeight: '600', fontFamily: font[600] },
   sample: { alignItems: 'center', paddingVertical: space.sm },
+  forgot: { alignItems: 'center', gap: space.xs },
   cameraWrap: {
     height: 320,
     borderRadius: radius.lg,

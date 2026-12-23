@@ -3,7 +3,7 @@ import Link from 'next/link'
 import { PageHeader, Kpi, StatusPill, EmptyState, Badge, Icon } from '@agrimarket/ui'
 import { authCookie } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
-import { vnd, dateTimeVN } from '@/lib/format'
+import { vnd, dateTimeVN, REFUND_KIND } from '@/lib/format'
 import { Act } from '@/components/admin-kit'
 
 interface Refund {
@@ -18,6 +18,10 @@ interface Refund {
   created_at: string
   completed_at: string | null
   reference: string | null
+  kind: 'COMPENSATION' | 'RETURN' | 'CANCEL'
+  beneficiary_bank: string | null
+  beneficiary_account: string | null
+  beneficiary_name: string | null
 }
 
 const REFUND_STATUS: Record<string, string> = {
@@ -105,8 +109,16 @@ export default async function AdminPayments() {
                       {r.order_code}
                     </Link>
                   </td>
-                  <td className="text-xs text-ink-500">{r.customer_email}</td>
-                  <td className="text-right tabular-nums">{vnd(r.amount_vnd)}</td>
+                  <td className="text-xs text-ink-500">
+                    {r.customer_email}
+                    <div className="text-ink-700">
+                      Nhận về: {r.beneficiary_account ? `${r.beneficiary_name ?? '—'} · ${r.beneficiary_bank ?? '—'} · ${r.beneficiary_account}` : 'chưa có tài khoản'}
+                    </div>
+                  </td>
+                  <td className="text-right tabular-nums">
+                    {vnd(r.amount_vnd)}
+                    <div className="text-xs font-normal text-ink-600">{REFUND_KIND[r.kind] ?? r.kind}</div>
+                  </td>
                   <td className="max-w-56 break-words text-xs text-ink-600">
                     {r.reason}<div className="text-xs break-all">Mã hoàn: {r.id}</div>
                     {r.reference && <div>Mã giao dịch {r.reference}</div>}

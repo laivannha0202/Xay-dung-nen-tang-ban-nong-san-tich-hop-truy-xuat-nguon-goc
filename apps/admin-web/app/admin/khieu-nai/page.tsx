@@ -50,7 +50,7 @@ export default async function AdminComplaints({ searchParams }: { searchParams: 
 
       {open > 0 && sp.status !== 'RESOLVED' && sp.status !== 'CLOSED' && (
         <Alert tone="warning">
-          {open} khiếu nại chưa giải quyết. Khách nhận thông báo qua email mỗi lần bạn trả lời trong hội thoại.
+          {open} khiếu nại chưa giải quyết. Mỗi câu trả lời hiển thị trong tài khoản của khách.
         </Alert>
       )}
 

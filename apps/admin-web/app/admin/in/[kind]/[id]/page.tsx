@@ -2,7 +2,7 @@ import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { authCookie, requireAdmin } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
-import { vnd, qty, dateVN, dateTimeVN, STATUS_LABEL, PAYMENT_METHOD, codDue } from '@/lib/format'
+import { vnd, qty, dateVN, dateTimeVN, STATUS_LABEL, PAYMENT_METHOD, codDue, REFUND_KIND } from '@/lib/format'
 import { PrintButton } from '@/components/quick-tools'
 import { PrintDoc, DocSection, DocFields, DocTable } from '@/components/print-doc'
 import { Alert } from '@agrimarket/ui'
@@ -62,8 +62,11 @@ interface Refund {
   completed_at: string | null
   customer_email: string
   doc_code: string
-  kind: 'COMPENSATION' | 'RETURN'
+  kind: 'COMPENSATION' | 'RETURN' | 'CANCEL'
   shipping_vnd: number
+  beneficiary_bank: string | null
+  beneficiary_account: string | null
+  beneficiary_name: string | null
 }
 interface Movement {
   id: string
@@ -404,7 +407,8 @@ export default async function DocumentPage({
                 ['Khách hàng', r.customer_email],
                 ['Đơn hàng', r.order_code],
                 ['Số tiền hoàn', vnd(r.amount_vnd)],
-                ['Loại', r.kind === 'RETURN' ? 'Trả hàng' : 'Bồi thường'],
+                ['Loại', REFUND_KIND[r.kind] ?? r.kind],
+                ['Tài khoản nhận tiền', r.beneficiary_account ? `${r.beneficiary_name ?? '—'} · ${r.beneficiary_bank ?? '—'} · ${r.beneficiary_account}` : 'Chưa cung cấp'],
                 ['Gồm phí vận chuyển', r.shipping_vnd > 0 ? vnd(r.shipping_vnd) : 'Không'],
                 ['Lý do', r.reason],
                 ['Trạng thái', REFUND_STATUS[r.status] ?? r.status],

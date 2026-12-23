@@ -15,6 +15,8 @@ import { customerRoutes } from './routes/customer.js'
 import { adminRoutes } from './routes/admin.js'
 import { adminOpsRoutes } from './routes/adminOps.js'
 import { uploadRoutes } from './routes/uploads.js'
+import { operationRoutes } from './routes/operations.js'
+import { runMaintenance } from './services/maintenance.js'
 import { warehouseRoutes } from './routes/warehouse.js'
 
 export async function buildApp() {
@@ -109,6 +111,7 @@ export async function buildApp() {
       await scope.register(statementRoutes)
       await scope.register(warehouseRoutes)
       await scope.register(uploadRoutes)
+      await scope.register(operationRoutes)
     },
     { prefix: '/api/v1' },
   )
@@ -121,4 +124,8 @@ if (isMain) {
   const app = await buildApp()
   await app.listen({ port: config.port, host: config.host })
   app.log.warn(`AgriMarket API on http://localhost:${config.port} (docs at /docs)`)
+  // Overdue unpaid orders and expired reservations, at start and every ten minutes.
+  const sweep = () => runMaintenance().catch((err) => app.log.error({ err }, 'maintenance failed'))
+  void sweep()
+  setInterval(sweep, 10 * 60_000).unref()
 }

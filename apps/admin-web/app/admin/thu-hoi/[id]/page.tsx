@@ -11,6 +11,8 @@ interface Contact {
   id: string
   order_id: string
   order_code: string
+  recipient_name: string | null
+  recipient_phone: string | null
   customer_email: string
   customer_name: string | null
   customer_phone: string | null
@@ -93,7 +95,7 @@ export default async function AdminRecallDetail({ params }: { params: Promise<{ 
               <thead>
                 <tr>
                   <th>Đơn</th>
-                  <th>Khách</th>
+                  <th>Người nhận / Tài khoản</th>
                   <th>Giai đoạn</th>
                   <th className="text-right">Số lượng</th>
                   <th className="text-right">Đã trả lại</th>
@@ -110,9 +112,12 @@ export default async function AdminRecallDetail({ params }: { params: Promise<{ 
                       </Link>
                     </td>
                     <td>
-                      <p className="font-medium text-ink-900">{c.customer_name ?? '—'}</p>
+                      <p className="font-medium text-ink-900">
+                        {c.recipient_name ?? '—'}
+                        {c.recipient_phone && <span className="font-normal text-ink-600"> · {c.recipient_phone}</span>}
+                      </p>
                       <p className="text-xs text-ink-500">
-                        {c.customer_email}
+                        Tài khoản: {c.customer_name ?? '—'} · {c.customer_email}
                         {c.customer_phone && ` · ${c.customer_phone}`}
                       </p>
                     </td>
@@ -206,7 +211,12 @@ export default async function AdminRecallDetail({ params }: { params: Promise<{ 
       </section>
 
       {r.status === 'OPEN' ? (
-        <section className="card-pad">
+        <section className="card-pad space-y-3">
+          {pendingContact > 0 && (
+            <Alert tone="warning">
+              Còn {pendingContact} khách chưa được liên hệ. Ghi nhận liên hệ cho từng khách trước, rồi mới kết thúc đợt thu hồi.
+            </Alert>
+          )}
           <PatchForm
             path={`/admin/recalls/${r.id}/close`}
             method="POST"

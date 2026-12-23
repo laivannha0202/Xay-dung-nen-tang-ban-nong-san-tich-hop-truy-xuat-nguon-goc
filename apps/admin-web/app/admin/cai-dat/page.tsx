@@ -3,6 +3,8 @@ import { authCookie } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
 import { PatchForm, Field } from '@/components/admin-kit'
 import { ServiceAreaConsole } from '@/components/service-area-console'
+import { ShopSettingsForm } from '@/components/shop-settings-form'
+import { MaintenanceRunner } from '@/components/maintenance-runner'
 
 interface Setting { key: string; value: string }
 
@@ -10,6 +12,7 @@ export default async function AdminSettings() {
   const settings = await serverFetch<Setting[]>('/admin/settings', await authCookie())
   const rows = settings ?? []
   const strategy = rows.find((s) => s.key === 'allocation_strategy')?.value ?? 'FIFO'
+  const initial = Object.fromEntries(rows.map((s) => [s.key, s.value]))
 
   return (
     <div className="space-y-5">
@@ -52,6 +55,13 @@ export default async function AdminSettings() {
             </>
           }
         />
+      </section>
+
+      <ShopSettingsForm initial={initial} />
+
+      <section className="card-pad space-y-3">
+        <SectionHeader title="Xử lý đơn quá hạn" hint="Hủy đơn chưa thanh toán quá hạn và giải phóng lô đang giữ đã hết hạn. Chạy ngay, không chờ lịch." />
+        <MaintenanceRunner />
       </section>
 
       <ServiceAreaConsole />

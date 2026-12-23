@@ -97,6 +97,8 @@ Hướng dẫn đầy đủ (cài đặt, database, migrations, Expo Go, xử l�
 - Phân bổ lô mặc định FIFO theo ngày nhập kho; FEFO bật được ở `/admin/cai-dat` (`settings.allocation_strategy`).
 - Giao hàng **chỉ trong tỉnh Hưng Yên**: địa chỉ lưu bằng mã xã/phường (`wards.code`), server kiểm lại vùng giao trong transaction đặt hàng. Phí 20.000₫, miễn phí từ 500.000₫.
 - Đơn: `tổng = tiền hàng sau giảm lô − voucher + phí giao`. COD chỉ ghi đã thu sau khi giao; đơn chuyển khoản phải thu tiền (có mã tham chiếu) mới xuất kho.
+- Đơn chuyển khoản chưa thu quá hạn (mặc định 24 giờ) tự hủy; lô giữ chỗ đã hết hạn được giải phóng để đổi lô. API chạy việc này khi khởi động và mỗi 10 phút.
+- **Trước khi bán thật**, vào Quản trị → Cài đặt nhập tên, địa chỉ, hotline, mã số thuế và **tài khoản ngân hàng thật** (dữ liệu mẫu dùng số `0000000000`). Chưa có tài khoản thì không đặt được đơn chuyển khoản.
 - Hoàn tiền theo hàng trả: đúng giá trị thực trả của phần hàng (đã trừ giảm lô và voucher theo tỷ lệ); phí giao chỉ hoàn khi lỗi do cửa hàng. Bồi hoàn không trả hàng phải ghi lý do và không vượt số đã thu. Lượt voucher không được trả lại khi hủy đơn.
 
 ## Vận hành an toàn

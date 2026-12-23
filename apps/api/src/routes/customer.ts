@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { FAVOURITES_MAX, RECENTLY_VIEWED_MAX, type ProductMemory } from '@agrimarket/core'
 import { cancelOrder } from '../services/orderCancellation.js'
+import { storeInfo } from '../services/storeSettings.js'
 import { one, q, tx, txq, type Tx } from '../db.js'
 import { parse, pagination } from '../lib/validate.js'
 import { requireCustomer, requireUser } from '../lib/auth.js'
@@ -566,6 +567,10 @@ export async function customerRoutes(app: FastifyInstance) {
       const items = body.items ?? (cart ? await txq<{ product_id: string; quantity: number }>(c,
         `SELECT product_id, quantity FROM cart_items WHERE cart_id = $1`, [cart.id]) : [])
       if (items.length === 0) throw errors.invalid('Giỏ hàng trống.')
+      // Without a receiving account the shopper would have nowhere to send the money.
+      if (body.payment_method === 'BANK_TRANSFER' && !(await storeInfo(c)).bank) {
+        throw errors.invalid('Cửa hàng chưa cấu hình tài khoản nhận chuyển khoản. Vui lòng chọn thanh toán khi nhận hàng.')
+      }
 
       const quote = await buildQuote(c, items, body.promotion_code ?? null)
       // A code typed at checkout must still be usable at submit. If it expired, ran out or fell
@@ -611,6 +616,12 @@ export async function customerRoutes(app: FastifyInstance) {
       const orderId = order!.order_id
 
       await allocateAndReserve(c, orderId, quote)
+      // The deadline shown to the shopper is fixed now; later setting changes do not move it.
+      if (body.payment_method === 'BANK_TRANSFER' && quote.total_vnd > 0) {
+        const { payment_deadline_hours } = await storeInfo(c)
+        await txq(c, `UPDATE orders SET pay_before = placed_at + make_interval(hours => $2) WHERE id=$1`,
+          [orderId, payment_deadline_hours])
+      }
 
       if (quote.total_vnd > 0) {
         await txq(
@@ -726,8 +737,23 @@ export async function customerRoutes(app: FastifyInstance) {
       }
     }
     if (order.total_vnd === 0) payment!.is_paid = true
+    // What to pay, where and by when, for a transfer order that is still waiting for money.
+    let payment_instructions = null
+    if (order.payment_method === 'BANK_TRANSFER' && order.payment_status === 'UNPAID' && !payment!.is_paid
+      && (order.status === 'PENDING' || order.status === 'CONFIRMED' || order.status === 'PREPARING')) {
+      const info = await storeInfo()
+      if (info.bank) {
+        payment_instructions = {
+          ...info.bank,
+          amount_vnd: order.total_vnd as number,
+          content: order.code as string,
+          pay_before: order.status === 'PREPARING' ? null : order.pay_before,
+        }
+      }
+    }
     return {
       ...order,
+      payment_instructions,
       lines,
       complaint_options,
       payment,
@@ -754,11 +780,11 @@ export async function customerRoutes(app: FastifyInstance) {
     }
     if (f.from) {
       params.push(f.from)
-      where.push(`o.placed_at >= $${params.length}::date`)
+      where.push(`(o.placed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date >= $${params.length}::date`)
     }
     if (f.to) {
       params.push(f.to)
-      where.push(`o.placed_at < ($${params.length}::date + 1)`)
+      where.push(`(o.placed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date <= $${params.length}::date`)
     }
     const clause = where.join(' AND ')
     const rows = await q(

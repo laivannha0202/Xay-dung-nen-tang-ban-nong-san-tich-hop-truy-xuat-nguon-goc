@@ -3,7 +3,7 @@ import { STATUS_LABEL } from '@agrimarket/core'
 import { notFound } from 'next/navigation'
 import { authCookie } from '@/lib/session'
 import { serverFetch } from '@/lib/api'
-import { vnd, qty, dateVN, dateTimeVN, ORDER_STATUS, PAYMENT_STATUS, SAFETY as SAFETY_LABEL, codDue } from '@/lib/format'
+import { vnd, qty, dateVN, dateTimeVN, ORDER_STATUS, PAYMENT_STATUS, SAFETY as SAFETY_LABEL, codDue, REFUND_KIND } from '@/lib/format'
 import { Act, CreateForm, Field, PatchForm } from '@/components/admin-kit'
 import { ReallocateForm, RefundForm, ShipForm } from '@/components/admin-order-console'
 import { CopyButton, PrintButton } from '@/components/quick-tools'
@@ -50,7 +50,7 @@ interface Order {
   delivery_note: string
   packing_ready: boolean
   payment: { paid_vnd: number; is_paid: boolean; method: string | null; reference: string | null; paid_at: string | null } | null
-  refunds: Array<{ id: string; kind: 'COMPENSATION' | 'RETURN'; return_id: string | null; amount_vnd: number; shipping_vnd: number; status: string; reason: string; created_at: string; reference: string | null }>
+  refunds: Array<{ id: string; kind: 'COMPENSATION' | 'RETURN' | 'CANCEL'; return_id: string | null; amount_vnd: number; shipping_vnd: number; status: string; reason: string; created_at: string; reference: string | null; beneficiary_bank: string | null; beneficiary_account: string | null; beneficiary_name: string | null }>
   late_transfers: Array<{ id: string; amount_vnd: number; reference: string; received_at: string; refunded_at: string | null; refund_reference: string | null }>
   shipment: { carrier: string; tracking_code: string; courier_name: string; status: string; delivered_at: string | null } | null
   returns: Array<{ id: string; allocation_id: string; product_name: string; batch_code: string; warehouse_name: string; quantity: number; unit: string; status: string; reason: string; received_at: string; disposal_reason: string | null; refund_id: string | null; refundable_vnd: number }>
@@ -175,6 +175,16 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
         {nextActions.map((a) => (
           <Act key={a.path} path={`/admin/orders/${o.id}/${a.path}`} label={a.label} className="btn-primary" promptLabel={a.path === 'retry_delivery' ? 'Lý do giao lại (xác nhận hàng vẫn đang vận chuyển)' : undefined} promptField="note" />
         ))}
+        {o.status === 'DELIVERY_FAILED' && (
+          <Act
+            path={`/admin/orders/${o.id}/close-failed`}
+            label="Đóng đơn giao thất bại"
+            className="btn-secondary"
+            promptLabel="Lý do đóng đơn (chỉ khi đã nhận đủ hàng về kho)"
+            promptField="reason"
+            confirmText="Đơn sẽ chuyển sang Đã hủy. Hệ thống tạo phiếu hoàn tiền phần đã thu, nếu có."
+          />
+        )}
         {o.status === 'PREPARING' && !o.needs_reallocation && (shipBlock ? (
           <p className="hint">{shipBlock}</p>
         ) : o.packing_ready ? (
@@ -392,7 +402,12 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
               {o.refunds.map((r) => (
                 <li key={r.id} className="flex flex-wrap items-center gap-2">
                   <span className="font-medium tabular-nums">{vnd(r.amount_vnd)}</span>
-                  <span className="text-ink-600">{r.kind === 'RETURN' ? 'Trả hàng' : 'Bồi thường'}{r.shipping_vnd > 0 ? ' · gồm phí ship' : ''}</span>
+                  <span className="text-ink-600">{REFUND_KIND[r.kind] ?? r.kind}{r.shipping_vnd > 0 ? ' · gồm phí ship' : ''}</span>
+                  <span className="text-ink-600">
+                    {r.beneficiary_account
+                      ? `Nhận về: ${r.beneficiary_name ?? '—'} · ${r.beneficiary_bank ?? '—'} · ${r.beneficiary_account}`
+                      : 'Chưa có tài khoản nhận tiền'}
+                  </span>
                   <StatusPill value={r.status} />
                   <span className="text-ink-600">{r.reason}</span>
                   {r.reference && <span className="text-ink-600">Mã giao dịch {r.reference}</span>}

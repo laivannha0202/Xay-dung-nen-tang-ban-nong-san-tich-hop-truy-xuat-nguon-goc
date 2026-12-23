@@ -48,7 +48,7 @@ const newIdempotencyKey = () =>
 
 type PendingCheckout = { key: string; body: string }
 
-export function CheckoutFlow({ customerId }: { customerId: string }) {
+export function CheckoutFlow({ customerId, bankTransferAvailable }: { customerId: string; bankTransferAvailable: boolean }) {
   const { refresh } = useCart()
   const [addresses, setAddresses] = useState<Address[]>([])
   const [addressId, setAddressId] = useState('')
@@ -409,7 +409,9 @@ export function CheckoutFlow({ customerId }: { customerId: string }) {
           <div className="space-y-1.5 text-sm">
             {[
               { v: 'COD' as const, label: 'Thanh toán khi nhận hàng (COD)' },
-              { v: 'BANK_TRANSFER' as const, label: 'Chuyển khoản ngân hàng (Admin xác nhận thủ công)' },
+              ...(bankTransferAvailable
+                ? [{ v: 'BANK_TRANSFER' as const, label: 'Chuyển khoản ngân hàng (Admin xác nhận thủ công)' }]
+                : []),
             ].map((o) => (
               <label key={o.v} className="flex items-center gap-2 text-ink-700">
                 <input type="radio" name="method" checked={method === o.v} onChange={() => setMethod(o.v)} />

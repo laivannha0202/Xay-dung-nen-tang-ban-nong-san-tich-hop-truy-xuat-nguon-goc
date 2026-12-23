@@ -38,12 +38,15 @@ const PAGE_SIZE = 20
 export default async function AdminOrders({
   searchParams,
 }: {
-  searchParams: Promise<{ status?: string; search?: string; page?: string; from?: string; to?: string }>
+  searchParams: Promise<{ status?: string; payment_status?: string; payment_method?: string; needs_reallocation?: string; search?: string; page?: string; from?: string; to?: string }>
 }) {
   const sp = await searchParams
   const page = Math.max(1, Number(sp.page ?? 1))
   const filterQs = new URLSearchParams()
   if (sp.status) filterQs.set('status', sp.status)
+  if (sp.payment_status) filterQs.set('payment_status', sp.payment_status)
+  if (sp.payment_method) filterQs.set('payment_method', sp.payment_method)
+  if (sp.needs_reallocation) filterQs.set('needs_reallocation', sp.needs_reallocation)
   if (sp.search) filterQs.set('search', sp.search)
   if (sp.from) filterQs.set('from', sp.from)
   if (sp.to) filterQs.set('to', sp.to)
@@ -59,7 +62,17 @@ export default async function AdminOrders({
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
   const href = (patch: Record<string, string | number | undefined>) => {
     const p = new URLSearchParams()
-    const base = { status: sp.status, search: sp.search, from: sp.from, to: sp.to, page, ...patch }
+    const base = {
+      status: sp.status,
+      payment_status: sp.payment_status,
+      payment_method: sp.payment_method,
+      needs_reallocation: sp.needs_reallocation,
+      search: sp.search,
+      from: sp.from,
+      to: sp.to,
+      page,
+      ...patch,
+    }
     for (const [k, v] of Object.entries(base)) if (v !== undefined && v !== '' && !(k === 'page' && v === 1)) p.set(k, String(v))
     return `/admin/don-hang${p.size ? `?${p}` : ''}`
   }
@@ -73,6 +86,14 @@ export default async function AdminOrders({
           <div className="flex flex-wrap items-center gap-2">
             <Toolbar action="/admin/don-hang" search={{ name: 'search', value: sp.search }} placeholder="Mã đơn, email, SĐT, tên khách" submitLabel="Tìm">
               {sp.status && <input type="hidden" name="status" value={sp.status} />}
+              {sp.payment_method && <input type="hidden" name="payment_method" value={sp.payment_method} />}
+              {sp.needs_reallocation && <input type="hidden" name="needs_reallocation" value={sp.needs_reallocation} />}
+              <select name="payment_status" defaultValue={sp.payment_status ?? ''} className="input w-auto" aria-label="Thanh toán">
+                <option value="">Mọi thanh toán</option>
+                {Object.entries(PAYMENT_STATUS).map(([v, l]) => (
+                  <option key={v} value={v}>{l}</option>
+                ))}
+              </select>
               <label className="flex items-center gap-1 text-xs text-ink-600">
                 Từ
                 <input type="date" name="from" defaultValue={sp.from ?? ''} className="input w-[9.5rem]" />
@@ -93,9 +114,35 @@ export default async function AdminOrders({
         }
       />
 
+      <div className="flex flex-wrap gap-1">
+        <Link
+          href={href({ status: 'DELIVERY_FAILED', payment_status: undefined, payment_method: undefined, needs_reallocation: undefined, page: 1 })}
+          className={`chip whitespace-nowrap ${sp.status === 'DELIVERY_FAILED' ? 'chip-active' : ''}`}
+        >
+          Giao thất bại
+        </Link>
+        <Link
+          href={href({ status: 'DELIVERED', payment_status: 'UNPAID', payment_method: undefined, needs_reallocation: undefined, page: 1 })}
+          className={`chip whitespace-nowrap ${sp.status === 'DELIVERED' && sp.payment_status === 'UNPAID' ? 'chip-active' : ''}`}
+        >
+          COD đã giao chưa thu
+        </Link>
+        <Link
+          href={href({ status: undefined, payment_status: 'UNPAID', payment_method: 'BANK_TRANSFER', needs_reallocation: undefined, page: 1 })}
+          className={`chip whitespace-nowrap ${sp.payment_method === 'BANK_TRANSFER' && sp.payment_status === 'UNPAID' ? 'chip-active' : ''}`}
+        >
+          Chờ chuyển khoản
+        </Link>
+        <Link
+          href={href({ status: undefined, payment_status: undefined, payment_method: undefined, needs_reallocation: '1', page: 1 })}
+          className={`chip whitespace-nowrap ${sp.needs_reallocation === '1' ? 'chip-active' : ''}`}
+        >
+          Chờ đổi lô
+        </Link>
+      </div>
       <div className="flex gap-1 overflow-x-auto pb-1">
         {STATUS_TABS.map((t) => (
-          <Link key={t.v} href={href({ status: t.v, page: 1 })} className={`chip whitespace-nowrap ${(sp.status ?? '') === t.v ? 'chip-active' : ''}`}>
+          <Link key={t.v} href={href({ status: t.v, payment_method: undefined, needs_reallocation: undefined, page: 1 })} className={`chip whitespace-nowrap ${(sp.status ?? '') === t.v && !sp.payment_method && !sp.needs_reallocation ? 'chip-active' : ''}`}>
             {t.label}
             {counts && (counts[t.v || 'ALL'] ?? 0) > 0 && (
               <span className="ml-1.5 text-[11px] tabular-nums opacity-70">{counts[t.v || 'ALL']}</span>

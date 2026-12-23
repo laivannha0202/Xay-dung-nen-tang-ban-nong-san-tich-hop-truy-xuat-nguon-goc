@@ -112,12 +112,13 @@ export function LoginForm({ next }: { next?: string }) {
     setBusy(true)
     setError(null)
     try {
-      const res = await api<{ user: { role: string } }>('/auth/login', {
+      const res = await api<{ user: { role: string }; must_change_password?: boolean }>('/auth/login', {
         method: 'POST',
         body: JSON.stringify({ email, password }),
       })
       // Admins land on the other site; the storefront does not render admin routes.
-      window.location.href = next ?? (res.user.role === 'ADMIN' ? `${ADMIN_WEB}/admin` : '/tai-khoan')
+      window.location.href = res.must_change_password ? '/tai-khoan/bao-mat'
+        : next ?? (res.user.role === 'ADMIN' ? `${ADMIN_WEB}/admin` : '/tai-khoan')
     } catch (err) {
       setError(err instanceof ApiFailure ? err.payload.message : 'Đăng nhập thất bại.')
       setBusy(false)

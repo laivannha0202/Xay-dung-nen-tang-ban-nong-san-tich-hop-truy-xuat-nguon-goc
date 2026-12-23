@@ -1,5 +1,8 @@
-import { STORE, storeContactLines } from '@agrimarket/core'
+import { STORE, storeContactLines, type StoreInfo } from '@agrimarket/core'
 import { BrandLogo } from '@agrimarket/ui'
+import { serverFetch } from '@/lib/api'
+
+interface SavedStore { store: { name: string; legal_name: string; address: string; hotline: string; email: string; tax_code: string } }
 
 /** Vietnamese date on paper: day/month/year, never a two-digit year. */
 const ISSUED = new Intl.DateTimeFormat('vi-VN', {
@@ -21,7 +24,7 @@ export interface DocSignoff {
  * Printed document frame shared by every phiếu: A4, store letterhead, optional contact lines.
  * Rendered outside the admin shell so nothing but the document reaches paper (see print.css).
  */
-export function PrintDoc({
+export async function PrintDoc({
   title,
   code,
   issuedAt,
@@ -39,13 +42,24 @@ export function PrintDoc({
   signoffs?: DocSignoff[]
   children: React.ReactNode
 }) {
-  const contacts = storeContactLines()
+  // The identity staff saved under Cài đặt; build-time values only fill what was never entered.
+  const saved = (await serverFetch<SavedStore>('/store-info'))?.store
+  const store: StoreInfo = {
+    name: saved?.name || STORE.name,
+    legalName: saved?.legal_name || STORE.legalName,
+    address: saved?.address || STORE.address,
+    hotline: saved?.hotline || STORE.hotline,
+    email: saved?.email || STORE.email,
+    website: STORE.website,
+    taxCode: saved?.tax_code || STORE.taxCode,
+  }
+  const contacts = storeContactLines(store)
   return (
     <article className="doc">
       <header className="doc-head">
         <div className="doc-brand">
           <BrandLogo size="lg" wordmark />
-          {STORE.legalName && <p className="doc-legal">{STORE.legalName}</p>}
+          {store.legalName && <p className="doc-legal">{store.legalName}</p>}
           {contacts.map((line) => (
             <p key={line} className="doc-contact">
               {line}
@@ -76,7 +90,7 @@ export function PrintDoc({
       )}
 
       <footer className="doc-foot">
-        <span>{STORE.name} — in từ hệ thống quản trị AgriMarket</span>
+        <span>{store.name} — in từ hệ thống quản trị AgriMarket</span>
         <span>Trang in A4 · tiền tệ VND</span>
       </footer>
     </article>

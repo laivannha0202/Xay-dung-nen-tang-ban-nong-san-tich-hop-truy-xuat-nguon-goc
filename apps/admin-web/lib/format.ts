@@ -18,3 +18,10 @@ export {
   codDue,
   STATUS_LABEL,
 } from '@agrimarket/core'
+
+/** Refund kinds as the API stores them; CANCEL is created by closing a failed delivery. */
+export const REFUND_KIND: Record<string, string> = {
+  COMPENSATION: 'Bồi thường',
+  RETURN: 'Trả hàng',
+  CANCEL: 'Hủy đơn',
+}

@@ -15,7 +15,8 @@ export interface User {
 interface Ctx {
   user: User | null
   booting: boolean
-  login: (email: string, password: string) => Promise<void>
+  /** Resolves true when the password used was temporary and must be replaced now. */
+  login: (email: string, password: string) => Promise<boolean>
   register: (input: { name: string; email: string; phone: string; password: string }) => Promise<void>
   /** Re-reads `/me` so every header using the context sees an edited profile at once. */
   refresh: () => Promise<void>
@@ -23,6 +24,8 @@ interface Ctx {
   adoptToken: (token: string) => Promise<void>
   /** Resolves `{ revoked }`: false means the bearer may still be valid server-side. */
   logout: () => Promise<{ revoked: boolean }>
+  /** Drops local auth state without calling the server: for when the session is already dead. */
+  clearSession: () => Promise<void>
 }
 
 const AuthCtx = createContext<Ctx | null>(null)
@@ -84,16 +87,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const login = useCallback(async (email: string, password: string) => {
     const version = ++generation.current
-    const res = await api<{ token: string; user: User }>('/auth/login', {
+    const res = await api<{ token: string; user: User; must_change_password?: boolean }>('/auth/login', {
       method: 'POST',
       body: { email, password },
     })
     if (res.user.role !== 'CUSTOMER') throw new ApiError(403, 'FORBIDDEN', 'Vui lòng sử dụng tài khoản khách hàng.')
-    if (generation.current !== version) return
+    if (generation.current !== version) return false
     await persist(res.token)
-    if (generation.current !== version) return
+    if (generation.current !== version) return false
     setToken(res.token)
     setUser(res.user)
+    return res.must_change_password === true
   }, [persist])
 
   const register = useCallback(async (input: { name: string; email: string; phone: string; password: string }) => {
@@ -137,6 +141,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return { revoked }
   }, [persist])
 
+  const clearSession = useCallback(async () => {
+    generation.current += 1
+    setToken(null)
+    setUser(null)
+    await persist(null)
+  }, [persist])
+
   // Favourites and recently viewed follow the account: login merges the device's guest lists,
   // logout (user → null) drops back to the guest lists left on this device.
   useEffect(() => {
@@ -144,8 +155,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [user?.id])
 
   const value = useMemo(
-    () => ({ user, booting, login, register, logout, refresh, adoptToken }),
-    [user, booting, login, register, logout, refresh, adoptToken],
+    () => ({ user, booting, login, register, logout, clearSession, refresh, adoptToken }),
+    [user, booting, login, register, logout, clearSession, refresh, adoptToken],
   )
   return <AuthCtx.Provider value={value}>{children}</AuthCtx.Provider>
 }

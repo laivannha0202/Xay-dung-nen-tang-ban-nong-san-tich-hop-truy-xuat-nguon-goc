@@ -1,6 +1,6 @@
 import Link from 'next/link'
 import { BrandLogo, Icon } from '@agrimarket/ui'
-import { storeContactLines } from '@agrimarket/core'
+import { getStoreInfo, storeContactEntries } from '@/lib/store-info'
 
 const COLUMNS: Array<{ title: string; links: Array<{ href: string; label: string }> }> = [
   {
@@ -28,21 +28,27 @@ const COLUMNS: Array<{ title: string; links: Array<{ href: string; label: string
     links: [
       { href: '/tim-kiem', label: 'Tra cứu nguồn gốc' },
       { href: '/chinh-sach/giao-hang', label: 'Giao hàng' },
+      { href: '/chinh-sach/thanh-toan', label: 'Thanh toán' },
       { href: '/chinh-sach/doi-tra', label: 'Đổi trả & hoàn tiền' },
+      { href: '/chinh-sach/khieu-nai', label: 'Khiếu nại & hoàn tiền' },
+      { href: '/chinh-sach/dieu-khoan', label: 'Điều khoản mua hàng' },
       { href: '/chinh-sach/bao-mat', label: 'Bảo mật thông tin' },
+      { href: '/chinh-sach/lien-he', label: 'Liên hệ' },
     ],
   },
 ]
 
-export function SiteFooter() {
+export async function SiteFooter() {
+  const store = (await getStoreInfo())?.store ?? null
   return (
     <footer className="mt-12 border-t border-ink-200 bg-ink-100">
       <div className="mx-auto grid max-w-[1440px] gap-8 px-4 py-10 sm:grid-cols-2 sm:px-5 lg:grid-cols-[1.4fr_1fr_1fr_1fr]">
         <div>
           <BrandLogo wordmark />
-          {storeContactLines().map((line) => (
-            <p key={line} className="mt-1 text-[12.5px] text-ink-500">
-              {line}
+          {store?.legal_name && <p className="mt-2 text-[13px] font-medium text-ink-800">{store.legal_name}</p>}
+          {store && storeContactEntries(store).map((entry) => (
+            <p key={entry.label} className="mt-1 text-[12.5px] text-ink-500">
+              {entry.label}: {entry.value}
             </p>
           ))}
           <p className="mt-3 max-w-xs text-[13px] leading-relaxed text-ink-600">
@@ -69,7 +75,7 @@ export function SiteFooter() {
       </div>
       <div className="border-t border-ink-200">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-4 py-4 text-[11.5px] text-ink-500 sm:px-5">
-          <p>© {new Date().getFullYear()} AgriMarket · Giao hàng nội tỉnh Hưng Yên</p>
+          <p>© {new Date().getFullYear()} {store?.name ?? 'AgriMarket'} · Giao hàng nội tỉnh Hưng Yên</p>
           <p>Giá và tồn kho cập nhật theo lô hàng đang bán.</p>
         </div>
       </div>

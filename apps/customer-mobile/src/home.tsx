@@ -11,6 +11,7 @@ import { imgUrl, type Nav } from './nav'
 import { radius, space, theme, font, display } from './theme'
 import { useFetch } from './useFetch'
 import { BottomSheet, EmptyState, ErrorText, SearchBar } from './ui'
+import { RecallAlerts } from './shop'
 
 /** Mirrors the website's sort list, so the same server param means the same order on both. */
 const SORTS = [
@@ -264,6 +265,7 @@ export function HomeScreen({ nav }: { nav: Nav }) {
       </View>
 
       <ErrorText message={error} />
+      <RecallAlerts nav={nav} />
 
       {categories.length > 0 && (
         <View style={s.catRow}>

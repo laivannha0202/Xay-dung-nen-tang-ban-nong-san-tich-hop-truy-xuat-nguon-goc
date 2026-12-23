@@ -3,7 +3,7 @@ import { errors } from '../lib/errors.js'
 import { audit, releaseAllocations } from './pricing.js'
 import { refundTotals } from './payments.js'
 
-export async function cancelOrder(c: Tx, id: string, actorId: string, reason: string, customerId: string | null) {
+export async function cancelOrder(c: Tx, id: string, actorId: string | null, reason: string, customerId: string | null) {
   const [order] = await txq<{ status: string }>(c, `
     SELECT status FROM orders WHERE id=$1 AND ($2::uuid IS NULL OR customer_id=$2) FOR UPDATE`,
     [id, customerId])

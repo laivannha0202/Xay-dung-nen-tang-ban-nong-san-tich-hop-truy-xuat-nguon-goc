@@ -1,5 +1,6 @@
 import type { MetadataRoute } from 'next'
 import { serverFetch } from '@/lib/api'
+import { POLICY_SLUGS } from '@/lib/policies'
 
 const SITE = process.env.NEXT_PUBLIC_WEB_URL ?? 'http://localhost:3000'
 export const dynamic = 'force-dynamic'
@@ -29,7 +30,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     { url: SITE, lastModified: now, priority: 1 },
     { url: `${SITE}/san-pham`, lastModified: now, priority: 0.9 },
     { url: `${SITE}/tim-kiem`, lastModified: now, priority: 0.5 },
-    ...['giao-hang', 'doi-tra', 'bao-mat'].map((s) => ({ url: `${SITE}/chinh-sach/${s}`, lastModified: now, priority: 0.3 })),
+    ...POLICY_SLUGS.map((s) => ({ url: `${SITE}/chinh-sach/${s}`, lastModified: now, priority: 0.3 })),
     ...(categories ?? []).map((c) => ({ url: `${SITE}/danh-muc/${c.slug}`, lastModified: now, priority: 0.8 })),
     ...products.map((p) => ({
       url: `${SITE}/san-pham/${p.slug}`,

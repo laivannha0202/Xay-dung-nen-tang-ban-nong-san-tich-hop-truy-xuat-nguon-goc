@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Image, Linking, Pressable, RefreshControl, ScrollView, Share, StyleSheet, Text, View } from 'react-native'
 import Ionicons from '@expo/vector-icons/Ionicons'
 import * as ImagePicker from 'expo-image-picker'
-import type { Address, Order, OrderSummary, ProductDetail, Quote, TracePayload, Voucher } from './types'
+import type { Address, OrderDetail, OrderSummary, ProductDetail, Quote, TracePayload, Voucher } from './types'
 import { productPrice } from '@agrimarket/core'
 import { ApiError, API_BASE, api } from './api'
 import { useAuth } from './auth'
@@ -41,6 +41,8 @@ import {
 } from './screens3'
 import { VoucherSheet, VouchersScreen } from './vouchers'
 import { WardPicker } from './ward-picker'
+import { OrderPaymentInstructions, PaymentInstructionsCard, RecallAlerts, useStoreInfo } from './shop'
+import { RefundAccountCard } from './refund'
 import { SavedScreen } from './home'
 
 /**
@@ -472,6 +474,10 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
   const { user } = useAuth()
   const [addressId, setAddressId] = useState<string | null>(null)
   const [payment, setPayment] = useState<'COD' | 'BANK_TRANSFER'>('COD')
+  // Transfer needs a configured bank account; without one the API refuses the order (422).
+  const { data: store } = useStoreInfo()
+  const bankReady = !!store?.bank
+  const method = bankReady ? payment : 'COD'
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -594,7 +600,7 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
         if (!selected || !quote) return
         attempt = { key: newIdempotencyKey(), body: {
           // A rejected code is shown with its reason but never submitted with the order.
-          address_id: selected, payment_method: payment, quote_version: quote.version, promotion_code: quote.promotion ? promo ?? undefined : undefined, note,
+          address_id: selected, payment_method: method, quote_version: quote.version, promotion_code: quote.promotion ? promo ?? undefined : undefined, note,
         } }
         await storage.set(storageKey, JSON.stringify(attempt))
       }
@@ -677,6 +683,7 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
         <Text style={s.body}>
           {placed.code ? `Mã đơn ${placed.code}. ` : ''}Tồn kho đã được giữ chỗ theo lô hiển thị.
         </Text>
+        <OrderPaymentInstructions orderId={placed.id} />
         {/* Replace, don't push: a finished checkout must never sit under a Back press — that
             would re-mount the form and could mint a second order. */}
         <Button
@@ -805,14 +812,17 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
       <SectionLabel>Phương thức thanh toán</SectionLabel>
       {([
         ['COD', 'Thanh toán khi nhận hàng (COD)'],
-        ['BANK_TRANSFER', 'Chuyển khoản — Admin xác nhận thủ công'],
-      ] as const).map(([value, label]) => (
-        <Pressable key={value} onPress={() => setPayment(value)}>
-          <Card style={payment === value ? s.selected : undefined}>
+        ['BANK_TRANSFER', bankReady ? 'Chuyển khoản — Admin xác nhận thủ công' : 'Chuyển khoản — hiện chưa khả dụng'],
+      ] as const).map(([value, label]) => {
+        const enabled = value === 'COD' || bankReady
+        return (
+        <Pressable key={value} disabled={!enabled} onPress={() => setPayment(value)} accessibilityState={{ disabled: !enabled, selected: method === value }}>
+          <Card style={[method === value ? s.selected : undefined, !enabled && { opacity: 0.5 }]}>
             <Text style={s.body}>{label}</Text>
           </Card>
         </Pressable>
-      ))}
+        )
+      })}
 
       {quotePending && (
         <Card>
@@ -889,6 +899,7 @@ function OrdersScreen({ nav }: { nav: Nav }) {
     <Scroll reload={reload}>
       <Text style={s.h1}>Đơn hàng</Text>
       <Text style={s.muted}>{data?.total ?? 0} đơn · lọc theo trạng thái hoặc khoảng ngày đặt.</Text>
+      <RecallAlerts nav={nav} />
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={s.tabs} contentContainerStyle={s.tabsRow}>
         {ORDER_TABS.map((t) => (
           <Pressable key={t.v} onPress={() => setStatus(t.v)} style={[s.tab, status === t.v && s.tabOn]}>
@@ -959,7 +970,7 @@ const COMPLAINT_TYPES = [
 ]
 
 function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
-  const { data: o, error, reload } = useFetch<Order>(() => api<Order>(`/me/orders/${id}`), [id])
+  const { data: o, error, reload } = useFetch<OrderDetail>(() => api<OrderDetail>(`/me/orders/${id}`), [id])
   const confirm = useConfirm()
   const { reload: cartReload } = useCart()
   const [busy, setBusy] = useState(false)
@@ -1206,6 +1217,7 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
           Đơn chuyển khoản được xác nhận thủ công. Ghi mã đơn {o.code} trong nội dung chuyển khoản.
         </Text>
       )}
+      <PaymentInstructionsCard instructions={o.payment_instructions} />
       {!!o.refunds?.length && (
         <Card>
           <Text style={s.cardTitle}>Hoàn tiền</Text>
@@ -1218,6 +1230,7 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
           ))}
         </Card>
       )}
+      <RefundAccountCard order={o} onSaved={reload} />
       {o.shipment && (
         <Card>
           <Text style={s.cardTitle}>Vận chuyển</Text>

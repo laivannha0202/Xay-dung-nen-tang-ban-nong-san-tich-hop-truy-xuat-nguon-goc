@@ -9,6 +9,7 @@ import { CategoryTile } from '@/components/category-tile'
 import { HomeHero } from '@/components/home-hero'
 import { PromoBanners } from '@/components/promo-banners'
 import { RecentlyViewedRow } from '@/components/saved-products'
+import { RecallAlerts } from '@/components/recall-alerts'
 
 // The catalog is supplied by the API at runtime, which may be offline during a build.
 export const dynamic = 'force-dynamic'
@@ -59,6 +60,7 @@ export default async function HomePage() {
 
   return (
     <div className="-mt-3 space-y-4 sm:mt-0 sm:space-y-10">
+      <RecallAlerts />
       <div className="flex items-center justify-between gap-2 text-[13px] text-ink-700 md:hidden">
         <DeliveryPicker compact />
         <Link href="/tim-kiem" className="inline-flex min-h-9 items-center font-semibold text-brand-700 hover:underline">

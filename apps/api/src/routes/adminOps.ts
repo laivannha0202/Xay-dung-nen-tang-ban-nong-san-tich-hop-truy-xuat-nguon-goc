@@ -228,6 +228,8 @@ export async function adminOpsRoutes(app: FastifyInstance) {
         search: z.string().trim().max(100).optional(),
         status: z.string().optional(),
         payment_status: z.string().optional(),
+        payment_method: z.enum(['COD', 'BANK_TRANSFER']).optional(),
+        needs_reallocation: z.enum(['1']).optional(),
         from: dateOnly.optional(),
         to: dateOnly.optional(),
         format: z.enum(['json', 'csv']).default('json'),
@@ -250,6 +252,11 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       params.push(f.payment_status)
       where.push(`o.payment_status=$${params.length}`)
     }
+    if (f.payment_method) {
+      params.push(f.payment_method)
+      where.push(`o.payment_method=$${params.length}`)
+    }
+    if (f.needs_reallocation) where.push(`o.needs_reallocation`)
     if (f.from) {
       params.push(f.from)
       where.push(`(o.placed_at AT TIME ZONE 'Asia/Ho_Chi_Minh') >= $${params.length}::date`)
@@ -414,6 +421,10 @@ export async function adminOpsRoutes(app: FastifyInstance) {
           throw new AppError(409, 'INVALID_TRANSITION', `Không thể chuyển từ ${o.status} sang ${rule.to}.`)
         }
         if (action === 'deliver') {
+          // Lock the lots so a recall committing now cannot slip between this check and the hand-over.
+          await txq(c, `SELECT b.id FROM batches b WHERE b.id IN (
+              SELECT a.batch_id FROM order_line_allocations a JOIN order_lines l ON l.id=a.order_line_id
+               WHERE l.order_id=$1 AND a.shipped_qty>0) ORDER BY b.id FOR SHARE NOWAIT`, [id])
           // Goods recalled or spoiled while on the road must come back, not be handed over.
           const unsafe = await txq<{ code: string }>(c,
             `SELECT b.code FROM batches b WHERE b.id IN (
@@ -1203,7 +1214,7 @@ export async function adminOpsRoutes(app: FastifyInstance) {
       req.body,
     )
     await tx(async (c) => {
-      const target = await txq<{ role: string; status: string }>(c, `SELECT role, status FROM users WHERE id=$1 FOR UPDATE`, [id])
+      const target = await txq<{ role: string; status: string }>(c, `SELECT role, status FROM users WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, [id])
       if (target.length === 0) throw errors.notFound('tài khoản')
       if (target[0]!.role === 'ADMIN') throw errors.forbidden()
       // Token version bump kills existing sessions immediately (TC33).
@@ -1479,7 +1490,10 @@ export async function adminOpsRoutes(app: FastifyInstance) {
     // Stage and returned quantity follow the order as it is now, not as it was when recalled.
     const contacts = await q<{ customer_id: string }>(
       `SELECT rc.*, o.code AS order_code, u.email AS customer_email, cp.name AS customer_name, cp.phone AS customer_phone,
-              CASE o.status WHEN 'SHIPPING' THEN 'SHIPPING' WHEN 'DELIVERY_FAILED' THEN 'FAILED' ELSE 'DELIVERED' END AS stage,
+              -- A failed delivery closed as CANCELLED never reached the customer either.
+              CASE o.status WHEN 'SHIPPING' THEN 'SHIPPING' WHEN 'DELIVERY_FAILED' THEN 'FAILED' WHEN 'CANCELLED' THEN 'FAILED' ELSE 'DELIVERED' END AS stage,
+              -- The person to warn is whoever the parcel went to, not only the account holder.
+              o.address_snapshot->>'recipient_name' AS recipient_name, o.address_snapshot->>'phone' AS recipient_phone,
               COALESCE((SELECT SUM(ret.quantity) FROM order_returns ret
                  JOIN order_line_allocations a ON a.id=ret.allocation_id
                 WHERE ret.order_id=rc.order_id AND a.batch_id=$2),0) AS returned_qty
@@ -1524,6 +1538,11 @@ export async function adminOpsRoutes(app: FastifyInstance) {
     const body = parse(z.object({ summary: z.string().trim().min(5, 'Nhập biên bản kết thúc').max(1000) }), req.body)
     await tx(async (c) => {
       // Closing the recall never re-enables selling (ADM-04 rule).
+      const [open] = await txq<{ pending: number }>(c,
+        `SELECT COUNT(*)::int AS pending FROM recall_contacts WHERE recall_id=$1 AND contact_status='PENDING'`, [id])
+      if (open!.pending > 0) {
+        throw errors.conflict('CONTACTS_PENDING', `Còn ${open!.pending} khách chưa được liên hệ. Ghi nhận liên hệ trước khi đóng đợt thu hồi.`)
+      }
       await txq(c, `UPDATE recalls SET status='CLOSED', closed_at=now(), summary=$2 WHERE id=$1 AND status='OPEN'`, [id, body.summary])
       await audit(c, s.sub, 'recall.closed', 'recall', id, body.summary)
     })
@@ -1663,18 +1682,40 @@ export async function adminOpsRoutes(app: FastifyInstance) {
 
   app.patch('/admin/settings', async (req) => {
     const s = await requireAdmin(req)
-    // Two operational knobs only: allocation strategy, and the low-stock threshold the
-    // warehouse screen counts against. Anything else needs a real consumer first.
-    const body = parse(
-      z.discriminatedUnion('key', [
+    // Operational knobs plus the shop's own identity and receiving account; every key has a consumer.
+    const text = z.string().trim().max(200)
+    const setting = z.discriminatedUnion('key', [
         z.object({ key: z.literal('allocation_strategy'), value: z.enum(['FIFO', 'FEFO']) }),
         z.object({ key: z.literal('low_stock_threshold'), value: z.string().trim().regex(/^\d{1,4}$/, 'Ngưỡng phải là số 0–9999') }),
-      ]),
-      req.body,
-    )
+        z.object({ key: z.literal('payment_deadline_hours'), value: z.string().trim().regex(/^([1-9]|[1-9]\d|1[0-6]\d)$/, 'Hạn thanh toán từ 1 đến 169 giờ') }),
+        z.object({ key: z.literal('store_name'), value: text }),
+        z.object({ key: z.literal('store_legal_name'), value: text }),
+        z.object({ key: z.literal('store_address'), value: text }),
+        z.object({ key: z.literal('store_hotline'), value: z.string().trim().regex(/^([\d .+-]{8,20})?$/, 'Số hotline không hợp lệ') }),
+        z.object({ key: z.literal('store_email'), value: z.union([z.literal(''), z.string().trim().email('Email không hợp lệ')]) }),
+        z.object({ key: z.literal('store_tax_code'), value: z.string().trim().regex(/^(\d{10}(-\d{3})?)?$/, 'Mã số thuế gồm 10 số (hoặc 10-3 số)') }),
+        z.object({ key: z.literal('bank_name'), value: text }),
+        z.object({ key: z.literal('bank_account_number'), value: z.string().trim().regex(/^(\d{6,20})?$/, 'Số tài khoản gồm 6–20 chữ số') }),
+        z.object({ key: z.literal('bank_account_name'), value: text }),
+      ])
+    // A form saves all its fields together: one bad value must not leave a new bank name next to
+    // the old account number.
+    const batch = (req.body as { entries?: unknown } | null)?.entries !== undefined
+    const entries = batch
+      ? parse(z.object({ entries: z.array(setting).min(1).max(20) }), req.body).entries
+      : [parse(setting, req.body)]
     await tx(async (c) => {
-      await txq(c, `INSERT INTO settings (key, value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=$2`, [body.key, body.value])
-      await audit(c, s.sub, 'settings.updated', 'settings', body.key, '', null, { value: body.value })
+      for (const { key, value } of entries) {
+        await txq(c, `INSERT INTO settings (key, value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=$2`, [key, value])
+        await audit(c, s.sub, 'settings.updated', 'settings', key, '', null, { value })
+      }
+      if (batch && entries.some((e) => e.key.startsWith('bank_'))) {
+        const [bank] = await txq<{ filled: number }>(c, `SELECT COUNT(*)::int AS filled FROM settings
+          WHERE key IN ('bank_name','bank_account_number','bank_account_name') AND btrim(value)<>''`)
+        if (bank!.filled !== 0 && bank!.filled !== 3) {
+          throw errors.invalid('Nhập đủ ngân hàng, số tài khoản và chủ tài khoản (hoặc để trống cả ba).')
+        }
+      }
     })
     return { ok: true }
   })

@@ -5,6 +5,8 @@ import { serverFetch } from '@/lib/api'
 import { vnd, qty, dateTimeVN, ORDER_STATUS, PAYMENT_STATUS, PAYMENT_METHOD, ORDER_TIMELINE, REFUND_STATUS, orderAmounts, orderLineTotals } from '@/lib/format'
 import { OrderActions } from '@/components/order-actions'
 import { BuyAgain } from '@/components/buy-again'
+import { PaymentInstructions, type PaymentInstructionsData } from '@/components/payment-instructions'
+import { RefundAccountForm, type OpenRefund } from '@/components/refund-account-form'
 import { Icon, StatusPill, Alert, Badge } from '@agrimarket/ui'
 
 export interface OrderDetail {
@@ -58,7 +60,8 @@ export interface OrderDetail {
   updated_at: string
   payment: { paid_vnd: number; is_paid: boolean; paid_at: string | null; method: string | null; reference: string | null } | null
   shipment: { carrier: string; tracking_code: string; status: string; shipped_at: string | null; delivered_at: string | null } | null
-  refunds: Array<{ amount_vnd: number; status: string; reason: string }>
+  refunds: Array<OpenRefund & { reason: string }>
+  payment_instructions: PaymentInstructionsData | null
 }
 
 /** A cancelled or failed order stops the timeline where it broke. */
@@ -245,6 +248,17 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
           </section>
         </div>
       </div>
+
+      {order.payment_instructions && order.payment_status === 'UNPAID' && (
+        <PaymentInstructions data={order.payment_instructions} />
+      )}
+
+      {order.refunds.some((r) => ['PENDING', 'APPROVED'].includes(r.status)) && (
+        <RefundAccountForm
+          orderId={order.id}
+          refunds={order.refunds.filter((r) => ['PENDING', 'APPROVED'].includes(r.status))}
+        />
+      )}
 
       <BuyAgain orderId={order.id} />
 

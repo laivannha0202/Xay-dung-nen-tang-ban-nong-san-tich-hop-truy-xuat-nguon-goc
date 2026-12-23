@@ -3,6 +3,7 @@ import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'r
 import { ApiError, api } from './api'
 import { useAuth } from './auth'
 import { useConfirm } from './dialog'
+import { useStoreInfo } from './shop'
 import { dateVN, REVIEW_STATUS } from './format'
 import type { Nav } from './nav'
 import { space, theme, font } from './theme'
@@ -174,6 +175,7 @@ interface ComplaintDetail {
 /** One complaint with its reply history; a reply is only offered while support still has it open. */
 export function ComplaintDetailScreen({ id }: { id: string }) {
   const { data, error, reload } = useFetch<ComplaintDetail>(() => api<ComplaintDetail>(`/me/complaints/${id}`), [id])
+  const { data: store } = useStoreInfo()
   const [reply, setReply] = useState('')
   const [busy, setBusy] = useState(false)
   const [replyError, setReplyError] = useState<string | null>(null)
@@ -248,7 +250,11 @@ export function ComplaintDetailScreen({ id }: { id: string }) {
           <Button icon="send-outline" label="Gửi phản hồi" onPress={() => void send()} busy={busy} disabled={reply.trim().length === 0} />
         </Card>
       ) : (
-        <Text style={s.muted}>Khiếu nại đã đóng. Liên hệ hotline AgriMarket nếu cần hỗ trợ thêm.</Text>
+        <Text style={s.muted}>
+          {store?.store.hotline
+            ? `Khiếu nại đã đóng. Gọi hotline ${store.store.hotline} nếu cần hỗ trợ thêm.`
+            : 'Khiếu nại đã đóng. Liên hệ AgriMarket nếu cần hỗ trợ thêm.'}
+        </Text>
       )}
     </Refreshable>
   )
@@ -465,7 +471,33 @@ export function AddressBookScreen() {
  * is dead the moment this succeeds — it must be replaced here or the next request logs out.
  */
 export function SecurityScreen() {
-  const { adoptToken, logout } = useAuth()
+  const { adoptToken, logout, clearSession } = useAuth()
+  const confirm = useConfirm()
+  const [delPassword, setDelPassword] = useState('')
+  const [delBusy, setDelBusy] = useState(false)
+  const [delError, setDelError] = useState<string | null>(null)
+
+  async function deleteAccount() {
+    setDelError(null)
+    const ok = await confirm({
+      title: 'Xóa tài khoản?',
+      message: 'Tài khoản sẽ bị xóa và bạn bị đăng xuất trên thiết bị này. Thao tác không thể hoàn tác.',
+      confirmLabel: 'Xóa tài khoản',
+      cancelLabel: 'Giữ tài khoản',
+      destructive: true,
+    })
+    if (!ok) return
+    setDelBusy(true)
+    try {
+      await api('/me/delete', { method: 'POST', body: { password: delPassword } })
+    } catch (e) {
+      setDelError(e instanceof ApiError ? e.message : 'Không xóa được tài khoản.')
+      setDelBusy(false)
+      return
+    }
+    // The server already invalidated the session, so only local state is dropped (no revoke call).
+    await clearSession()
+  }
   const [form, setForm] = useState({ current: '', next: '', confirm: '' })
   const [show, setShow] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -548,6 +580,19 @@ export function SecurityScreen() {
           onPress={() => {
             void logout().then(({ revoked }) => setError(revoked ? null : 'Đã đăng xuất trên máy này; máy chủ chưa xác nhận thu hồi phiên.'))
           }}
+        />
+      </Card>
+      <Card>
+        <Text style={s.cardTitle}>Xóa tài khoản</Text>
+        <Text style={s.muted}>Thao tác không thể hoàn tác. Máy chủ sẽ từ chối nếu tài khoản đang có việc chưa xong.</Text>
+        <Field label="Mật khẩu để xác nhận" value={delPassword} onChangeText={setDelPassword} secureTextEntry />
+        <ErrorText message={delError} />
+        <Button
+          label="Xóa tài khoản"
+          variant="secondary"
+          busy={delBusy}
+          disabled={!delPassword}
+          onPress={() => void deleteAccount()}
         />
       </Card>
     </Refreshable>

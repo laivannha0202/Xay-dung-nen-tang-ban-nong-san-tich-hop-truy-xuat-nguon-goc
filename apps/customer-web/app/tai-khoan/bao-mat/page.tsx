@@ -1,6 +1,7 @@
 import Link from 'next/link'
 import { currentCustomer } from '@/lib/session'
 import { ChangePassword } from '@/components/change-password'
+import { DeleteAccount } from '@/components/delete-account'
 import { AccountBreadcrumb } from '@/components/account-nav'
 import { PageHeader } from '@agrimarket/ui'
 
@@ -29,6 +30,9 @@ export default async function SecurityPage() {
           <Link href="/tai-khoan/khieu-nai" className="btn-secondary btn-sm mt-3">
             Liên hệ hỗ trợ
           </Link>
+          <div className="mt-6 border-t border-ink-100 pt-5">
+            <DeleteAccount customerId={user.id} />
+          </div>
         </section>
       </div>
     </div>
