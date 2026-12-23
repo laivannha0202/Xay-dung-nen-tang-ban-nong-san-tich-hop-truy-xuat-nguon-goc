@@ -1,5 +1,6 @@
 import PDFDocument from 'pdfkit'
 import QRCode from 'qrcode'
+import { fileURLToPath } from 'node:url'
 import type { TraceAlert, TracePayload as PublicTrace } from '@agrimarket/core'
 import { config } from '../config.js'
 
@@ -64,7 +65,7 @@ const ACTIVITY_LABEL: Record<string, string> = {
   OTHER: 'Khác',
 }
 
-const FONT = 'assets/Roboto-Regular.ttf'
+const FONT = fileURLToPath(new URL('../../assets/Roboto-Regular.ttf', import.meta.url))
 const dmy = (v: string | null) => (v ? new Date(v).toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' }) : '—')
 
 /**

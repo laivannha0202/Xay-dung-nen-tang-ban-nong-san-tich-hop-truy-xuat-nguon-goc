@@ -1,9 +1,11 @@
 import Link from 'next/link'
+import Image from 'next/image'
 import { vnd } from '@/lib/format'
 import { mediaUrl } from '@/lib/config'
 import { Icon } from '@agrimarket/ui'
 import type { Product } from '@agrimarket/core'
 import { QuickAdd } from '@/components/quick-add'
+import { FavoriteButton } from '@/components/product-memory'
 
 /**
  * Storefront tile: photo first, price loud, one tap to add. Stock detail (which lots, how many
@@ -18,7 +20,10 @@ export function ProductCard({ product }: { product: Product }) {
     <article className="group relative flex flex-col overflow-hidden rounded-[var(--radius-card)] border border-ink-200 bg-white transition-shadow duration-150 hover:shadow-[var(--shadow-card)]">
       <div className="relative aspect-square overflow-hidden rounded-t-[var(--radius-card)] bg-ink-100">
         {img ? (
-          <img
+          <Image
+            fill
+            sizes="(min-width: 1280px) 270px, (min-width: 768px) 24vw, (min-width: 640px) 32vw, 48vw"
+            unoptimized={!img.startsWith('/images/')}
             src={img}
             alt={product.name}
             loading="lazy"
@@ -33,6 +38,9 @@ export function ProductCard({ product }: { product: Product }) {
         </span>
       </div>
 
+      <div className="absolute top-1.5 right-1.5 z-10 rounded-lg bg-white/95">
+        <FavoriteButton productId={product.id} name={product.name} />
+      </div>
       <div className="flex flex-1 flex-col gap-1 px-2.5 pt-2.5 pb-2.5">
         <Link
           href={`/san-pham/${product.slug}`}

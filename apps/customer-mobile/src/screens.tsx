@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Image, Linking, Pressable, RefreshControl, ScrollView, Share, StyleSheet, Text, View } from 'react-native'
 import Ionicons from '@expo/vector-icons/Ionicons'
 import * as ImagePicker from 'expo-image-picker'
 import type { Address, Order, OrderSummary, ProductDetail, Quote, TracePayload, Voucher } from './types'
+import { productPrice } from '@agrimarket/core'
 import { ApiError, API_BASE, api } from './api'
 import { useAuth } from './auth'
 import { useCart } from './cart'
+import { storage } from './storage'
 import { favourites, recentlyViewed, useMemory } from './memory'
 import {
   FREE_SHIPPING_FROM_VND, ORDER_STATUS, PAYMENT_METHOD, PAYMENT_STATUS,
@@ -112,8 +114,9 @@ function Thumb({ uri, name, size = 64 }: { uri: string | null; name: string; siz
 }
 
 function ProductScreen({ nav, productKey }: { nav: Nav; productKey: string }) {
-  const { user } = useAuth()
-  const { add } = useCart()
+  const { add, cart } = useCart()
+  const [amount, setAmount] = useState(1)
+  const [adding, setAdding] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const { data: p, error: loadError } = useFetch<ProductDetail>(
@@ -136,17 +139,25 @@ function ProductScreen({ nav, productKey }: { nav: Nav; productKey: string }) {
     )
   }
 
-  async function addToCart() {
-    if (!user) {
-      setError('Vui lòng đăng nhập ở tab Tài khoản để thêm vào giỏ.')
-      return
-    }
+  const { listed, discount, from } = productPrice(p)
+  const step = qtyStep(p.unit)
+  const inCart = cart?.items.find((item) => item.product_id === p.id)?.quantity ?? 0
+  const remaining = Math.max(0, p.available - inCart)
+  const quantity = Math.min(amount, remaining)
+  const canAdd = p.in_stock && quantity >= step && !adding
+
+  async function addToCart(openCart = false) {
+    if (!canAdd || !p) return
+    setAdding(true)
     try {
-      await add(p!.id, 1)
-      setNotice(`Đã thêm 1 ${p!.unit} vào giỏ.`)
+      await add(p, quantity)
+      if (openCart) nav.openCart()
+      else setNotice(`Đã thêm ${qty(quantity)} ${p.unit} vào giỏ.`)
       setError(null)
     } catch (e) {
       setError((e as Error).message)
+    } finally {
+      setAdding(false)
     }
   }
 
@@ -168,8 +179,34 @@ function ProductScreen({ nav, productKey }: { nav: Nav; productKey: string }) {
       </View>
       <Text style={s.h1}>{p.name}</Text>
       <Text style={s.price}>
-        {vnd(p.base_price_vnd)}/{p.unit}
+        {discount > 0 && 'Từ '}{vnd(from)}/{p.unit}
       </Text>
+      {discount > 0 && (
+        <View style={{ gap: space.xs }}>
+          <View style={s.wrap}>
+            <Text style={[s.muted, { textDecorationLine: 'line-through' }]}>{vnd(listed)}</Text>
+            <Badge label={`−${discount}%`} tone="warn" />
+          </View>
+          <Text style={s.muted}>Giá tùy lô được phân bổ. Xem giá chính xác khi thanh toán.</Text>
+        </View>
+      )}
+      {p.in_stock && (
+        <View style={s.stepperRow}>
+          <Pressable accessibilityRole="button" accessibilityLabel="Giảm" style={s.stepBtn}
+            disabled={quantity <= step} onPress={() => setAmount(Math.max(step, quantity - step))}>
+            <Text style={s.stepText}>−</Text>
+          </Pressable>
+          <Text style={s.stepValue}>{qty(quantity)} {p.unit}</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="Tăng" style={s.stepBtn}
+            disabled={quantity + step > remaining} onPress={() => setAmount(quantity + step)}>
+            <Text style={s.stepText}>+</Text>
+          </Pressable>
+          <View style={{ flex: 1 }}>
+            <Button label={remaining < step ? 'Xem giỏ' : 'Mua ngay'} disabled={adding}
+              onPress={() => remaining < step ? nav.openCart() : void addToCart(true)} />
+          </View>
+        </View>
+      )}
       {p.description && <Text style={s.body}>{p.description}</Text>}
       {(p.origin_note || p.storage) && (
         <Card>
@@ -216,7 +253,7 @@ function ProductScreen({ nav, productKey }: { nav: Nav; productKey: string }) {
     <View style={s.stickyBar}>
       <View style={{ flex: 1 }}>
         <Text style={s.stickyPrice}>
-          {vnd(p.base_price_vnd)}
+          {discount > 0 && 'Từ '}{vnd(from)}
           <Text style={s.priceUnit}>/{p.unit}</Text>
         </Text>
         <Text style={p.in_stock ? s.inStock : s.outOfStock}>{p.in_stock ? 'Còn hàng' : 'Hết hàng'}</Text>
@@ -232,10 +269,10 @@ function ProductScreen({ nav, productKey }: { nav: Nav; productKey: string }) {
       </Pressable>
       <Pressable
         onPress={() => void addToCart()}
-        disabled={!p.in_stock}
+        disabled={!canAdd}
         accessibilityRole="button"
-        accessibilityLabel={`Thêm 1 ${p.unit} vào giỏ`}
-        style={({ pressed }) => [s.stickyBtn, !p.in_stock && { opacity: 0.5 }, pressed && { opacity: 0.85 }]}
+        accessibilityLabel={`Thêm ${qty(quantity)} ${p.unit} vào giỏ`}
+        style={({ pressed }) => [s.stickyBtn, !canAdd && { opacity: 0.5 }, pressed && { opacity: 0.85 }]}
       >
         <Ionicons name="cart-outline" size={17} color="#182230" />
         <Text style={s.stickyBtnText}>Thêm vào giỏ</Text>
@@ -246,32 +283,93 @@ function ProductScreen({ nav, productKey }: { nav: Nav; productKey: string }) {
 }
 
 export function CartScreen({ nav }: { nav: Nav }) {
-  const { cart, setQty, reload } = useCart()
+  const { cart, setQty, reload, clear, merge, syncError, retrySync, dismissRejected } = useCart()
+  const { user } = useAuth()
   const [error, setError] = useState<string | null>(null)
+  // The server's own price of this basket: near-expiry lots are discounted per batch and the
+  // delivery rule applies to the discounted goods. Guests and unpriceable baskets keep the estimate.
+  const { data: priced, error: pricingError } = useFetch(
+    async () => user && cart?.items.length
+      ? { cart, quote: await api<Quote>('/checkout/preview', { method: 'POST', body: {} }) }
+      : null,
+    [user?.id, cart],
+  )
+  const [hasPending, setHasPending] = useState(false)
+  useEffect(() => {
+    let active = true
+    setHasPending(false)
+    if (user) void storage.get(`agri.checkout.pending.${user.id}`).then((saved) => {
+      if (active) setHasPending(Boolean(saved))
+    }).catch(() => undefined)
+    return () => { active = false }
+  }, [user?.id])
+
+  if (hasPending) return (
+    <Scroll>
+      <Text style={s.h1}>Giỏ hàng</Text>
+      <EmptyState icon="cart-outline" title="Đơn hàng đang chờ xác nhận" hint="Kiểm tra yêu cầu đặt hàng trước khi thay đổi giỏ hàng." />
+      <Button label="Kiểm tra đơn đang xử lý" onPress={() => nav.push({ name: 'checkout' })} />
+    </Scroll>
+  )
+
+  // Device lines still waiting for the account, refused lines and sync failures are shown, never hidden.
+  const waiting = merge.lines.length > 0
+  const notice = merge.lines.length > 0 || merge.rejected.length > 0 || syncError ? (
+    <>
+      {merge.lines.length > 0 && (
+        <Card>
+          <Text style={s.muted}>
+            Chưa lưu được {merge.lines.length} sản phẩm từ giỏ trên thiết bị vào tài khoản: {merge.lines.map((l) => l.name).join(', ')}. Ứng dụng sẽ tự thử lại.
+          </Text>
+        </Card>
+      )}
+      {merge.rejected.length > 0 && (
+        <Card>
+          <Text style={s.cardTitle}>Một số sản phẩm không thể thêm vào giỏ:</Text>
+          {merge.rejected.map((message, i) => <Text key={i} style={s.muted}>{message}</Text>)}
+          <Button label="Đã hiểu" onPress={dismissRejected} />
+        </Card>
+      )}
+      {syncError && (
+        <>
+          <ErrorText message={syncError} />
+          <Button label="Thử lại" onPress={retrySync} />
+        </>
+      )}
+    </>
+  ) : null
 
   if (!cart || cart.items.length === 0) {
     return (
       <Scroll>
         <Text style={s.h1}>Giỏ hàng</Text>
+        {notice}
         <EmptyState icon="cart-outline" title="Giỏ hàng trống." hint="Chọn sản phẩm ở tab Trang chủ để bắt đầu." />
       </Scroll>
     )
   }
 
   const change = (productId: string, next: number) =>
-    void setQty(productId, next)
-      .then(reload)
-      .catch((e: Error) => setError(e.message))
-  const untilFree = FREE_SHIPPING_FROM_VND - cart.subtotal_vnd
+    void setQty(productId, next).catch((e: Error) => setError(e.message))
+  const quote = !pricingError && priced?.cart === cart ? priced.quote : null
+  const nearExpiry = quote ? quote.lines.reduce((s, l) => s + l.allocations.reduce((a, x) => a + x.discount_vnd, 0), 0) : 0
+  const goodsListed = quote ? quote.subtotal_vnd + nearExpiry : cart.subtotal_vnd
+  const goodsNet = quote ? quote.subtotal_vnd : cart.subtotal_vnd
+  const shipFee = quote ? quote.ship_fee_vnd : cart.ship_fee_estimate_vnd
+  const total = quote ? quote.total_vnd : cart.total_estimate_vnd
+  const untilFree = FREE_SHIPPING_FROM_VND - goodsNet
+  const clearCart = () =>
+    void clear().catch((e: Error) => setError(e.message))
 
   return (
     <Scroll reload={() => void reload()}>
       <Text style={s.h1}>Giỏ hàng</Text>
       <Text style={s.muted}>{cart.items.length} sản phẩm</Text>
+      {notice}
       {cart.items.map((i) => (
         <Card key={i.product_id}>
           <View style={s.productRow}>
-            <Thumb uri={imgUrl(i.image)} name={i.name} />
+            <Thumb uri={imgUrl(i.image, 128)} name={i.name} />
             <View style={s.productBody}>
               <Text style={s.cardTitle} numberOfLines={2}>
                 {i.name}
@@ -318,11 +416,13 @@ export function CartScreen({ nav }: { nav: Nav }) {
       ))}
       <ErrorText message={error} />
       <Card>
-        <Row label="Tạm tính" value={vnd(cart.subtotal_vnd)} />
+        <Row label="Tiền hàng theo giá niêm yết" value={vnd(goodsListed)} />
+        {nearExpiry > 0 && <Row label="Giảm lô cận hạn" value={`−${vnd(nearExpiry)}`} />}
+        <Row label={quote ? 'Phí giao (theo giỏ hiện tại)' : 'Phí giao (ước tính)'} value={shipFee === 0 ? 'Miễn phí' : vnd(shipFee)} />
         <Divider />
         <View style={s.between}>
-          <Text style={s.cardTitle}>Tổng dự kiến</Text>
-          <Text style={s.price}>{vnd(cart.total_estimate_vnd)}</Text>
+          <Text style={s.cardTitle}>{quote ? 'Tổng dự kiến' : 'Tổng ước tính'}</Text>
+          <Text style={s.price}>{vnd(total)}</Text>
         </View>
         {untilFree > 0 ? (
           <Text style={s.muted}>Thêm {vnd(untilFree)} để được miễn phí giao hàng.</Text>
@@ -331,20 +431,34 @@ export function CartScreen({ nav }: { nav: Nav }) {
         )}
         <View style={s.progressTrack}>
           <View
-            style={[s.progressFill, { width: `${Math.min(100, Math.round((cart.subtotal_vnd / FREE_SHIPPING_FROM_VND) * 100))}%` }]}
+            style={[s.progressFill, { width: `${Math.min(100, Math.round((goodsNet / FREE_SHIPPING_FROM_VND) * 100))}%` }]}
           />
         </View>
-        <Text style={s.muted}>Tiền tạm tính; giá và lô chính thức được chốt ở bước thanh toán.</Text>
+        <Text style={s.muted}>
+          {quote
+            ? `Giá đã tính theo lô hiện tại, có giảm lô cận hạn nếu có. Lô và giá chốt lại ở bước thanh toán; miễn phí giao từ ${vnd(FREE_SHIPPING_FROM_VND)}.`
+            : user
+              ? 'Chưa tính được giảm lô cận hạn; tổng theo giá niêm yết. Bước thanh toán hiển thị giá chốt.'
+              : 'Lô cận hạn có thể được giảm giá. Đăng nhập để xem giá đã tính theo lô.'}
+        </Text>
       </Card>
-      <Button icon="cart-outline" label="Tiến hành đặt hàng" onPress={() => nav.push({ name: 'checkout' })} />
+      {waiting ? (
+        <Text style={s.muted}>Chưa thể đặt hàng: còn {merge.lines.length} sản phẩm từ giỏ trên thiết bị chưa lưu vào tài khoản.</Text>
+      ) : (
+        <Button icon="cart-outline" label={user ? 'Tiến hành đặt hàng' : 'Đăng nhập để đặt hàng'}
+          onPress={() => user ? nav.push({ name: 'checkout' }) : nav.openAccount()} />
+      )}
+      <Button label="Xoá toàn bộ giỏ" variant="ghost" onPress={clearCart} />
     </Scroll>
   )
 }
 
 function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }) {
   const { reload } = useCart()
+  const { user } = useAuth()
   const [addressId, setAddressId] = useState<string | null>(null)
   const [payment, setPayment] = useState<'COD' | 'BANK_TRANSFER'>('COD')
+  const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   // Keyed on the order id: a replay can answer without a code, and an id is never absent.
@@ -352,8 +466,24 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
   const [form, setForm] = useState({ recipient_name: '', phone: '', ward_code: '', street_detail: '' })
   const { data: addresses, reload: reloadAddresses } = useFetch<Address[]>(() => api<Address[]>('/me/addresses'), [])
   const { data: me } = useFetch<{ name: string | null; phone: string | null }>(() => api('/me'), [])
-  // One key per checkout attempt; only a confirmed price change mints a new one.
-  const [idemKey, setIdemKey] = useState(() => newIdempotencyKey())
+  type Attempt = { key: string; body: { address_id: string; payment_method: 'COD' | 'BANK_TRANSFER'; quote_version: string; promotion_code?: string; note: string } }
+  const storageKey = `agri.checkout.pending.${user?.id ?? 'guest'}`
+  const [pending, setPending] = useState<Attempt | null>(null)
+  const [ready, setReady] = useState(false)
+  const submitting = useRef(false)
+  useEffect(() => {
+    let alive = true
+    setReady(false)
+    setPending(null)
+    if (user) void storage.get(storageKey).then((saved) => {
+      if (!alive) return
+      if (saved) setPending(JSON.parse(saved) as Attempt)
+      setReady(true)
+    }).catch(() => {
+      if (alive) setError('Không đọc được trạng thái đặt hàng. Vui lòng mở lại ứng dụng.')
+    })
+    return () => { alive = false }
+  }, [storageKey, user?.id])
 
   const selected = addressId ?? addresses?.find((a) => a.is_default && a.ward_code)?.id ?? addresses?.find((a) => a.ward_code)?.id ?? addresses?.[0]?.id ?? null
   // The applied code is what the server last accepted — typing or picking re-quotes with it.
@@ -438,45 +568,66 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
   async function placeOrder() {
     // A quote that is being recomputed (or was dropped) is never submitted: its version
     // belongs to an older address/voucher than the one the shopper is confirming.
-    if (!selected || !quote || quotePending || busy) return
+    if (!user || !ready || submitting.current || busy || (!pending && (!selected || !quote || quotePending))) return
+    submitting.current = true
     setBusy(true)
     setError(null)
+    let attempt = pending
     try {
+      const saved = await storage.get(storageKey)
+      if (saved) attempt = JSON.parse(saved) as Attempt
+      if (!attempt) {
+        if (!selected || !quote) return
+        attempt = { key: newIdempotencyKey(), body: {
+          address_id: selected, payment_method: payment, quote_version: quote.version, promotion_code: promo ?? undefined, note,
+        } }
+        await storage.set(storageKey, JSON.stringify(attempt))
+      }
+      setPending(attempt)
+      const found = await api<{ order_id: string | null; code: string | null }>(`/orders/by-request/${encodeURIComponent(attempt.key)}`)
+      if (found.order_id) {
+        await storage.del(storageKey)
+        setPending(null)
+        setPlaced({ id: found.order_id, code: found.code })
+        await reload().catch(() => undefined)
+        return
+      }
       const res = await api<{ order_id: string; code: string }>('/orders', {
         method: 'POST',
-        // CUS-12-03: the key is minted once per checkout attempt and reused on retry,
-        // so a network timeout cannot produce a second order.
-        headers: { 'idempotency-key': idemKey },
-        body: {
-          address_id: selected,
-          payment_method: payment,
-          quote_version: quote.version,
-          promotion_code: promo ?? undefined,
-        },
+        headers: { 'idempotency-key': attempt.key },
+        body: attempt.body,
       })
-      await reload()
+      await storage.del(storageKey)
+      setPending(null)
       setPlaced({ id: res.order_id, code: res.code })
+      await reload().catch(() => undefined)
       return
     } catch (e) {
       const err = e as ApiError
       // No answer (offline, timeout, server fault): the order may exist. Ask by key — the same
       // key never creates a second order — instead of sending the shopper back to re-submit.
-      if (err.code === 'NETWORK' || err.status >= 500) {
+      if (!(e instanceof ApiError) || err.code === 'NETWORK' || err.status >= 500 || err.status === 429 || err.code === 'IN_PROGRESS' || err.code === 'IDEMPOTENCY_MISMATCH') {
         setError('Mất kết nối khi đặt hàng. Đang kiểm tra lại đơn của bạn…')
         try {
-          const found = await api<{ order_id: string | null; code: string | null }>(
-            `/orders/by-request/${encodeURIComponent(idemKey)}`,
+          const found = attempt && await api<{ order_id: string | null; code: string | null }>(
+            `/orders/by-request/${encodeURIComponent(attempt.key)}`,
           )
-          if (found.order_id) {
-            await reload()
+          if (found?.order_id) {
+            await storage.del(storageKey)
+            setPending(null)
             setPlaced({ id: found.order_id, code: found.code })
+            await reload().catch(() => undefined)
             return
           }
-          setError('Chưa xác nhận được đơn. Kiểm tra mạng rồi bấm "Đặt lại đơn này" — không tạo đơn trùng.')
+          setError('Chưa xác nhận được đơn. Kiểm tra mạng rồi bấm "Kiểm tra / gửi lại đơn trước" để tránh tạo đơn trùng.')
         } catch {
-          setError('Chưa xác nhận được đơn. Kiểm tra mạng rồi bấm "Đặt lại đơn này" — không tạo đơn trùng.')
+          setError('Chưa xác nhận được đơn. Kiểm tra mạng rồi bấm "Kiểm tra / gửi lại đơn trước" để tránh tạo đơn trùng.')
         }
         return
+      }
+      if (![401, 403].includes(err.status)) {
+        await storage.del(storageKey)
+        setPending(null)
       }
       if (err.code === 'PRICE_CHANGED') {
         setError('Giá, tồn kho hoặc khuyến mãi vừa thay đổi. Xem lại tổng tiền mới rồi xác nhận lần nữa.')
@@ -484,12 +635,10 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
         setPromoInput('')
         // The shopper re-confirms against the fresh quote, so this is a new request,
         // not a retry of the rejected one.
-        setIdemKey(newIdempotencyKey())
       } else if (err.code === 'PROMOTION_EXPIRED') {
         setPromoError(err.message)
         setPromo(null)
         setPromoInput('')
-        setIdemKey(newIdempotencyKey())
         setError(null)
       } else if (err.code === 'OUT_OF_STOCK') {
         setError(`${err.message} Xem lại số lượng trong giỏ rồi đặt lại.`)
@@ -501,9 +650,13 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
       resetQuote()
       reloadQuote()
     } finally {
+      submitting.current = false
       setBusy(false)
     }
   }
+
+  // Same split as the web checkout: the listed goods total, the near-expiry saving, then the total.
+  const nearExpiry = quote ? quote.lines.reduce((s, l) => s + l.allocations.reduce((a, x) => a + x.discount_vnd, 0), 0) : 0
 
   if (placed) {
     return (
@@ -523,6 +676,15 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
       </Scroll>
     )
   }
+
+  if (pending) return (
+    <Scroll>
+      <Text style={s.h1}>Đơn hàng chưa xác nhận</Text>
+      <Text style={s.body}>Kiểm tra hoặc gửi lại đúng yêu cầu trước đó để tránh trùng đơn.</Text>
+      {error && <ErrorText message={error} />}
+      <Button label="Kiểm tra / gửi lại đơn trước" disabled={busy || !ready} onPress={() => void placeOrder()} />
+    </Scroll>
+  )
 
   return (
     <Scroll>
@@ -617,6 +779,17 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
         onRemove={removeVoucher}
       />
 
+      <SectionLabel>Ghi chú cho người bán</SectionLabel>
+      <Card>
+        <Field
+          label="Ghi chú"
+          value={note}
+          onChangeText={setNote}
+          placeholder="Ví dụ: giao ngoài giờ hành chính"
+          maxLength={500}
+        />
+      </Card>
+
       <SectionLabel>Phương thức thanh toán</SectionLabel>
       {([
         ['COD', 'Thanh toán khi nhận hàng (COD)'],
@@ -637,9 +810,10 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
       )}
       {quote && (
         <Card>
-          <Row label="Tiền hàng" value={vnd(quote.subtotal_vnd)} />
+          <Row label="Tiền hàng theo giá niêm yết" value={vnd(quote.subtotal_vnd + nearExpiry)} />
+          {nearExpiry > 0 && <Row label="Giảm lô cận hạn" value={`−${vnd(nearExpiry)}`} />}
           {quote.promotion_discount_vnd > 0 && <Row label="Khuyến mãi" value={`−${vnd(quote.promotion_discount_vnd)}`} />}
-          <Row label={quote.ship_fee_final ? 'Phí giao' : 'Phí giao (tạm tính)'} value={vnd(quote.ship_fee_vnd)} />
+          <Row label={quote.ship_fee_final ? 'Phí giao' : 'Phí giao (tạm tính)'} value={quote.ship_fee_vnd === 0 ? 'Miễn phí' : vnd(quote.ship_fee_vnd)} />
           <Divider />
           <View style={s.between}>
             <Text style={s.cardTitle}>Tổng</Text>
@@ -671,7 +845,7 @@ function CheckoutScreen({ nav, initialCode }: { nav: Nav; initialCode?: string }
         label={quotePending ? 'Đang tính lại giá…' : 'Xác nhận đặt hàng'}
         onPress={() => void placeOrder()}
         busy={busy}
-        disabled={!selected || !quote || quotePending || quote.address_status !== 'OK'}
+        disabled={!ready || !selected || !quote || quotePending || quote.address_status !== 'OK'}
       />
     </Scroll>
   )
@@ -960,6 +1134,7 @@ function OrderScreen({ nav, id }: { nav: Nav; id: string }) {
           {o.address_snapshot?.recipient_name} · {o.address_snapshot?.phone}
         </Text>
         <Text style={s.muted}>{o.address_snapshot?.full_address ?? o.address_snapshot?.street_detail}</Text>
+        {o.address_snapshot?.note ? <Text style={s.muted}>Ghi chú cho người bán: {o.address_snapshot.note}</Text> : null}
       </Card>
 
       <Card>

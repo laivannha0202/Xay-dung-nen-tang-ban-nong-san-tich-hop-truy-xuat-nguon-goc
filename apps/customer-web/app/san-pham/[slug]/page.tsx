@@ -4,7 +4,7 @@ import { serverFetch } from '@/lib/api'
 import { dateVN, vnd } from '@/lib/format'
 import { mediaUrl } from '@/lib/config'
 import { Icon, EmptyState } from '@agrimarket/ui'
-import type { Product, ProductDetail } from '@agrimarket/core'
+import { productPrice, type Product, type ProductDetail } from '@agrimarket/core'
 import { AddToCart } from '@/components/forms'
 import { FavoriteButton, RememberView } from '@/components/product-memory'
 import { ProductGallery } from '@/components/product-gallery'
@@ -41,9 +41,7 @@ export default async function ProductPage({ params }: { params: Promise<{ slug: 
     .slice(0, 4)
 
   const images = product.images.map((i) => mediaUrl(i.url)).filter((u): u is string => !!u)
-  const bestDiscount = Math.max(0, ...product.public_batches.map((b) => b.discount_percent ?? 0))
-  const price = product.base_price_vnd
-  const promoPrice = bestDiscount > 0 ? Math.round(price * (1 - bestDiscount / 100)) : null
+  const { listed: price, discount: bestDiscount, from } = productPrice(product)
   const out = Number(product.available) <= 0
 
   return (
@@ -78,12 +76,13 @@ export default async function ProductPage({ params }: { params: Promise<{ slug: 
               )}
 
               <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 border-y border-ink-200 py-3">
-                <span className="text-[30px] leading-none font-bold text-ink-900 tabular-nums">{vnd(promoPrice ?? price)}</span>
+                <span className="text-[30px] leading-none font-bold text-ink-900 tabular-nums">{bestDiscount > 0 && 'Từ '}{vnd(from)}</span>
                 <span className="text-[13px] text-ink-500">/{product.unit}</span>
-                {promoPrice && <span className="text-[13px] text-ink-500 line-through">{vnd(price)}</span>}
+                {bestDiscount > 0 && <span className="text-[13px] text-ink-500 line-through">{vnd(price)}</span>}
                 {bestDiscount > 0 && (
                   <span className="rounded bg-sand-500 px-1.5 py-0.5 text-[11.5px] font-bold text-white">-{bestDiscount}%</span>
                 )}
+                {bestDiscount > 0 && <p className="w-full text-xs text-ink-600">Giá tùy lô được phân bổ. Xem giá chính xác khi thanh toán.</p>}
               </div>
 
               <p className={`text-[13px] font-medium ${out ? 'text-rose-700' : 'text-brand-600'}`}>

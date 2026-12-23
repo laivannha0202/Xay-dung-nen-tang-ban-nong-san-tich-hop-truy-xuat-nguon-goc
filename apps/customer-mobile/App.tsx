@@ -16,6 +16,7 @@ import {
 } from '@agrimarket/core'
 import { AuthProvider, useAuth } from './src/auth'
 import { CartProvider, useCart } from './src/cart'
+import { refreshMemory } from './src/memory'
 import type { Nav } from './src/nav'
 import { AccountScreen, ScanScreen } from './src/screens2'
 import { CartScreen, Screen } from './src/screens'
@@ -60,7 +61,12 @@ function Shell() {
 
   const nav = useMemo<Nav>(
     () => ({
-      push: (r) => setNavState((s) => pushRoute(s, r)),
+      openAccount: () => setNavState((s) => openTab(s, 'account')),
+      openCart: () => setNavState((s) => openTab(s, 'cart')),
+      push: (r) => {
+        if (r.name === 'saved') void refreshMemory()
+        setNavState((s) => pushRoute(s, r))
+      },
       replace: (r) => setNavState((s) => replaceTop(s, r)),
       pop: () => {
         const next = backRoute(stateRef.current)
@@ -75,8 +81,8 @@ function Shell() {
   const goTab = useCallback(
     (next: Tab) => {
       setNavState((s) => openTab(s, next))
-      // Cart is shared with the web store, so re-read it whenever the user switches tabs.
-      void reload().catch(() => {})
+      if (next === 'home' || next === 'catalog') void refreshMemory()
+      if (next === 'cart') void reload().catch(() => {})
     },
     [reload],
   )
@@ -208,7 +214,7 @@ function Shell() {
 
       <View style={{ flex: 1 }}>
         {top?.name === 'products' ? (
-          <ProductListScreen nav={nav} q={top.q} category={top.category} />
+          <ProductListScreen nav={nav} q={top.q} category={top.category} sort={top.sort} inStock={top.inStock} />
         ) : top?.name === 'scan' ? (
           <ScanScreen nav={nav} />
         ) : top ? (
@@ -219,7 +225,7 @@ function Shell() {
           <ProductListScreen nav={nav} />
         ) : tab === 'cart' ? (
           <CartScreen nav={nav} />
-        ) : tab === 'orders' ? (
+        ) : tab === 'orders' && user ? (
           <Screen nav={nav} route={{ name: 'orders' }} />
         ) : (
           <AccountScreen nav={nav} />
@@ -300,7 +306,7 @@ const s = StyleSheet.create({
     height: 16,
     paddingHorizontal: 3,
     borderRadius: 8,
-    backgroundColor: theme.accent,
+    backgroundColor: theme.primary,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -346,7 +352,7 @@ const s = StyleSheet.create({
     height: 16,
     paddingHorizontal: 3,
     borderRadius: 8,
-    backgroundColor: theme.accent,
+    backgroundColor: theme.primary,
     alignItems: 'center',
     justifyContent: 'center',
   },

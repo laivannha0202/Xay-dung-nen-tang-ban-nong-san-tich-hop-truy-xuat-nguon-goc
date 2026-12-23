@@ -44,7 +44,9 @@ const ADDRESS_ERROR: Record<Quote['address_status'], string | null> = {
 const newIdempotencyKey = () =>
   typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `k-${Date.now()}-${Math.random()}`
 
-export function CheckoutFlow() {
+type PendingCheckout = { key: string; body: string }
+
+export function CheckoutFlow({ customerId }: { customerId: string }) {
   const { refresh } = useCart()
   const [addresses, setAddresses] = useState<Address[]>([])
   const [addressId, setAddressId] = useState('')
@@ -59,8 +61,19 @@ export function CheckoutFlow() {
   const [note, setNote] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  // One key per checkout attempt; only a confirmed price/code change mints a new one.
-  const [idemKey, setIdemKey] = useState(newIdempotencyKey)
+  const storageKey = `agri.checkout.pending.${customerId}`
+  const [pending, setPending] = useState<PendingCheckout | null>(null)
+  const [ready, setReady] = useState(false)
+  const submitting = useRef(false)
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(storageKey)
+      if (saved) setPending(JSON.parse(saved))
+      setReady(true)
+    } catch {
+      setError('Không đọc được trạng thái đặt hàng. Vui lòng bật bộ nhớ trình duyệt.')
+    }
+  }, [storageKey])
   const [showAddressForm, setShowAddressForm] = useState(false)
   const [wardCode, setWardCode] = useState('')
   const [addressError, setAddressError] = useState<string | null>(null)
@@ -177,48 +190,79 @@ export function CheckoutFlow() {
   }
 
   async function submit() {
-    if (!quote || !addressId || quoting || busy || quote.address_status !== 'OK') return
+    if (typeof navigator !== 'undefined' && navigator.locks) {
+      await navigator.locks.request(storageKey, { ifAvailable: true }, async (lock) => {
+        if (!lock) {
+          setError('Đơn hàng đang được xử lý ở một tab khác. Vui lòng kiểm tra lại sau.')
+          return
+        }
+        await submitLocked()
+      })
+      return
+    }
+    await submitLocked()
+  }
+
+  async function submitLocked() {
+    if (!ready || submitting.current || (!pending && (!quote || !addressId || quoting || quote.address_status !== 'OK'))) return
+    submitting.current = true
     setBusy(true)
     setError(null)
+    let attempt = pending
     try {
+      // Read again before sending, including attempts persisted by another browser tab.
+      const saved = localStorage.getItem(storageKey)
+      if (saved) attempt = JSON.parse(saved) as PendingCheckout
+      if (!attempt) {
+        if (!quote) return
+        attempt = { key: newIdempotencyKey(), body: JSON.stringify({
+          address_id: addressId, payment_method: method, promotion_code: applied ?? undefined,
+          quote_version: quote.version, note,
+        }) }
+        localStorage.setItem(storageKey, JSON.stringify(attempt))
+      }
+      setPending(attempt)
+      const found = await api<{ order_id: string | null }>(`/orders/by-request/${encodeURIComponent(attempt.key)}`)
+      if (found.order_id) {
+        localStorage.removeItem(storageKey)
+        window.location.href = `/dat-hang-thanh-cong/${found.order_id}`
+        return
+      }
       const res = await api<{ order_id: string; code: string }>('/orders', {
         method: 'POST',
-        headers: { 'idempotency-key': idemKey },
-        body: JSON.stringify({
-          address_id: addressId,
-          payment_method: method,
-          promotion_code: applied ?? undefined,
-          quote_version: quote.version,
-          note,
-        }),
+        headers: { 'idempotency-key': attempt.key },
+        body: attempt.body,
       })
-      await refresh()
+      localStorage.removeItem(storageKey)
+      await refresh().catch(() => undefined)
       window.location.href = `/dat-hang-thanh-cong/${res.order_id}`
       return
     } catch (e) {
+      if (e instanceof ApiFailure && e.status < 500 && ![401, 403, 429].includes(e.status) && !['IN_PROGRESS', 'IDEMPOTENCY_MISMATCH'].includes(e.payload.code)) {
+        localStorage.removeItem(storageKey)
+        setPending(null)
+      }
       if (e instanceof ApiFailure && e.payload.code === 'PRICE_CHANGED') {
         // Re-show the fresh quote so the shopper sees the new total before confirming again.
-        setQuote((e.payload.quote as Quote) ?? quote)
+        void loadPreview(applied)
         setError('Giá hoặc khuyến mãi vừa thay đổi. Vui lòng xem lại tổng tiền rồi xác nhận lần nữa.')
         setBusy(false)
         return
       }
       if (e instanceof ApiFailure && e.payload.code === 'IDEMPOTENCY_MISMATCH') {
-        // The key already belongs to a different body: confirm again under a fresh key.
-        setError('Thông tin đơn đã thay đổi trong lúc gửi. Vui lòng kiểm tra lại rồi xác nhận.')
-        setIdemKey(newIdempotencyKey())
-        void loadPreview(applied)
+        setError('Yêu cầu đã tồn tại. Vui lòng kiểm tra lại đơn đang xử lý.')
         setBusy(false)
         return
       }
       // No usable answer (offline, timeout, 5xx, request still in flight): the order may exist.
       // Ask by key — reusing it can never create a second order — instead of retrying blind.
-      if (!(e instanceof ApiFailure) || e.status >= 500 || e.payload.code === 'IN_PROGRESS') {
+      if (!(e instanceof ApiFailure) || e.status >= 500 || e.payload.code === 'IN_PROGRESS' || e.status === 429) {
         setError('Mất kết nối khi đặt hàng. Đang kiểm tra lại đơn của bạn…')
         try {
-          const found = await api<{ order_id: string | null }>(`/orders/by-request/${encodeURIComponent(idemKey)}`)
-          if (found.order_id) {
-            await refresh()
+          const found = attempt && await api<{ order_id: string | null }>(`/orders/by-request/${encodeURIComponent(attempt.key)}`)
+          if (found?.order_id) {
+            localStorage.removeItem(storageKey)
+            await refresh().catch(() => undefined)
             window.location.href = `/dat-hang-thanh-cong/${found.order_id}`
             return
           }
@@ -234,13 +278,23 @@ export function CheckoutFlow() {
         setVoucherError(e.payload.message)
         setPromoInput('')
         setApplied(null)
-        setIdemKey(newIdempotencyKey())
       }
       // Stock/price moved under the confirmed total: show the cart's real state, not the stale quote.
       void loadPreview(e.payload.code === 'PROMOTION_EXPIRED' ? null : applied)
       setBusy(false)
+    } finally {
+      submitting.current = false
+      setBusy(false)
     }
   }
+
+  if (pending) return (
+    <div className="surface space-y-3 p-6 text-center">
+      <p>Đang có một yêu cầu đặt hàng chưa xác nhận. Kiểm tra hoặc gửi lại đúng yêu cầu trước đó để tránh trùng đơn.</p>
+      {error && <p className="error-text">{error}</p>}
+      <button className="btn-primary" disabled={busy || !ready} onClick={submit}>Kiểm tra / gửi lại đơn trước</button>
+    </div>
+  )
 
   if (!quote && error) {
     return (
@@ -261,6 +315,11 @@ export function CheckoutFlow() {
       </div>
     )
   }
+
+  // Near-expiry discount is what the lots allocated to this order save the shopper; the server
+  // already applied it to `subtotal_vnd`, so listed = subtotal + discount reconciles to the total.
+  const nearExpiryDiscount = quote.lines.reduce((s, l) => s + l.allocations.reduce((a, x) => a + x.discount_vnd, 0), 0)
+  const goodsListed = quote.subtotal_vnd + nearExpiryDiscount
 
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_340px] lg:items-start">
@@ -362,6 +421,7 @@ export function CheckoutFlow() {
           <label className="label mt-4" htmlFor="note">Ghi chú cho người bán</label>
           <textarea
             id="note"
+            maxLength={500}
             className="input"
             rows={2}
             value={note}
@@ -426,9 +486,15 @@ export function CheckoutFlow() {
         <h2 className="text-base font-semibold text-ink-900">Xác nhận đơn</h2>
         <dl className="space-y-1.5 border-t border-ink-100 pt-3 text-sm">
           <div className="flex justify-between gap-3">
-            <dt className="text-ink-600">Tiền hàng</dt>
-            <dd className="tabular-nums text-ink-900">{vnd(quote.subtotal_vnd)}</dd>
+            <dt className="text-ink-600">Tiền hàng theo giá niêm yết</dt>
+            <dd className="tabular-nums text-ink-900">{vnd(goodsListed)}</dd>
           </div>
+          {nearExpiryDiscount > 0 && (
+            <div className="flex justify-between gap-3">
+              <dt className="text-ink-600">Giảm lô cận hạn</dt>
+              <dd className="tabular-nums font-medium text-brand-700">−{vnd(nearExpiryDiscount)}</dd>
+            </div>
+          )}
           {quote.promotion_discount_vnd > 0 && (
             <div className="flex items-center justify-between gap-3">
               <dt className="flex items-center gap-1.5 text-ink-600">
@@ -463,12 +529,17 @@ export function CheckoutFlow() {
         {quote.ward_name && (
           <p className="text-xs text-ink-600">Giao đến {quote.ward_name}, Tỉnh Hưng Yên {quote.ship_fee_final ? '' : '(chọn địa chỉ để chốt phí)'}</p>
         )}
+        <p className="text-xs text-ink-600">
+          {quote.ship_fee_vnd > 0
+            ? `Phí giao ${vnd(quote.ship_fee_vnd)} vì tiền hàng sau giảm chưa đến ${vnd(FREE_SHIPPING_FROM_VND)}. Tổng bên trên đã gồm phí này.`
+            : `Miễn phí giao vì tiền hàng sau giảm đạt ${vnd(FREE_SHIPPING_FROM_VND)}.`}
+        </p>
         {error && <Alert tone="danger">{error}</Alert>}
         {!error && ADDRESS_ERROR[quote.address_status] && <Alert tone="warning">{ADDRESS_ERROR[quote.address_status]}</Alert>}
         <button
           type="button"
           className="btn-buy w-full"
-          disabled={busy || quoting || quote.address_status !== 'OK'}
+          disabled={!ready || busy || quoting || quote.address_status !== 'OK'}
           onClick={submit}
         >
           {busy ? 'Đang đặt…' : quoting ? 'Đang tính lại giá…' : 'Xác nhận đặt hàng'}

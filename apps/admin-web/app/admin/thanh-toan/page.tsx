@@ -1,3 +1,4 @@
+import { StatementImport } from '@/components/statement-import'
 import Link from 'next/link'
 import { PageHeader, Kpi, StatusPill, EmptyState, Badge, Icon } from '@agrimarket/ui'
 import { authCookie } from '@/lib/session'
@@ -27,7 +28,11 @@ const REFUND_STATUS: Record<string, string> = {
 }
 
 export default async function AdminPayments() {
-  const refunds = await serverFetch<Refund[]>('/admin/refunds', await authCookie())
+  const cookie = await authCookie()
+  const [refunds,statements] = await Promise.all([
+    serverFetch<Refund[]>('/admin/refunds',cookie),
+    serverFetch<{id:string;reference:string;kind:string;target:string;amount_vnd:number;status:string;detail:string;occurred_at:string}[]>('/admin/payment-statements',cookie),
+  ])
   const rows = refunds ?? []
   const pending = rows.filter((r) => r.status === 'PENDING')
   const approved = rows.filter((r) => r.status === 'APPROVED')
@@ -51,6 +56,19 @@ export default async function AdminPayments() {
         <Kpi label="Đã hoàn tất" value={completed.length} icon="payment" tone="success" hint={`Đã hoàn ${vnd(completedTotal)}`} />
         <Kpi label="Tổng đề nghị hoàn" value={vnd(requestedTotal)} icon="report" tone="brand" />
       </div>
+
+      <StatementImport />
+      <section className="card p-4 space-y-3">
+        <h2 className="font-semibold">Lịch sử đối soát (500 giao dịch gần nhất)</h2>
+        {!statements ? <p>Không tải được dữ liệu đối soát.</p> : statements.length===0 ? <p>Chưa nhập sao kê.</p> :
+          <div className="overflow-x-auto"><table className="table-base"><thead><tr>
+            <th>Mã giao dịch</th><th>Loại / Mã đối tượng</th><th>Số tiền</th><th>Thời gian</th><th>Kết quả</th>
+          </tr></thead><tbody>{statements.map(s=><tr key={s.id}>
+            <td>{s.reference}</td><td>{s.kind}<div className="text-xs break-all">{s.target}</div></td><td>{vnd(s.amount_vnd)}</td><td>{dateTimeVN(s.occurred_at)}</td>
+            <td><strong>{s.status==='MATCHED'?'Đã khớp':'Cần kiểm tra'}</strong><div className="text-xs">{s.detail}</div></td>
+          </tr>)}</tbody></table></div>}
+        <p className="text-xs text-ink-600">Giao dịch cần kiểm tra có thể nhập lại nguyên dòng sau khi xử lý nguyên nhân. Hệ thống không tự chuyển tiền.</p>
+      </section>
 
       {pending.length > 0 && (
         <p className="text-sm text-ink-600">
@@ -90,7 +108,7 @@ export default async function AdminPayments() {
                   <td className="text-xs text-ink-500">{r.customer_email}</td>
                   <td className="text-right tabular-nums">{vnd(r.amount_vnd)}</td>
                   <td className="max-w-56 break-words text-xs text-ink-600">
-                    {r.reason}
+                    {r.reason}<div className="text-xs break-all">Mã hoàn: {r.id}</div>
                     {r.reference && <div>Mã giao dịch {r.reference}</div>}
                   </td>
                   <td>

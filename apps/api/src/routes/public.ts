@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify'
+import { buildHomeRows, FAVOURITES_MAX, type Category, type Product } from '@agrimarket/core'
 import type pg from 'pg'
 import { z } from 'zod'
 import { one, q, tx, txq } from '../db.js'
@@ -36,6 +37,12 @@ const PRODUCT_LIST_SQL = `
     ${AVAILABILITY_LATERAL}
    WHERE p.status = 'ACTIVE' AND c.status = 'ACTIVE'
 `
+
+/** Rated products kept per category as the aisle candidate pool; rows only show a few of them. */
+const HOME_CATEGORY_LIMIT = 8
+
+type HomeSlot = 'featured' | 'newest' | 'catalog'
+type HomeRow = Product & { slot: HomeSlot; pos: number }
 
 interface TraceRow {
   id: string
@@ -186,13 +193,18 @@ export async function publicRoutes(app: FastifyInstance) {
     const rows = await q(
       `SELECT * FROM (${PRODUCT_LIST_SQL} ${whereSql}
         ${having.length ? `AND ${having.join(' AND ')}` : ''}) t
-       ORDER BY ${orderBy} LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+       ORDER BY ${orderBy}, t.id LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
       params,
     )
     const countParams = params.slice(0, params.length - 2)
+    // Count only what the filters read: the stock lateral runs just for the in-stock filter.
     const total = await one<{ n: number }>(
-      `SELECT COUNT(*)::int AS n FROM (${PRODUCT_LIST_SQL} ${whereSql}
-        ${having.length ? `AND ${having.join(' AND ')}` : ''}) t`,
+      `SELECT COUNT(*)::int AS n
+         FROM products p
+         JOIN categories c ON c.id = p.category_id
+         ${having.length ? AVAILABILITY_LATERAL : ''}
+        WHERE p.status = 'ACTIVE' AND c.status = 'ACTIVE' ${whereSql}
+        ${having.length ? `AND ${having.join(' AND ')}` : ''}`,
       countParams,
     )
     return { data: rows, page, pageSize, total: total?.n ?? 0 }
@@ -217,10 +229,10 @@ export async function publicRoutes(app: FastifyInstance) {
     return { products, categories }
   })
 
-  /** Recently viewed: the browser keeps the ids, the server decides what is still on sale. */
+  /** Resolve favourites and history without exposing products removed from sale. */
   app.get('/products/by-ids', async (req) => {
-    const { ids } = parse(z.object({ ids: z.string().max(600) }), req.query ?? {})
-    const list = ids.split(',').filter((id) => /^[0-9a-f-]{36}$/i.test(id)).slice(0, 12)
+    const { ids } = parse(z.object({ ids: z.string().max(37 * FAVOURITES_MAX) }), req.query ?? {})
+    const list = ids.split(',').filter((id) => /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)).slice(0, FAVOURITES_MAX)
     if (list.length === 0) return { data: [] }
     const rows = await q(
       `SELECT * FROM (${PRODUCT_LIST_SQL} AND p.id = ANY($1::uuid[])) t`,
@@ -304,27 +316,56 @@ export async function publicRoutes(app: FastifyInstance) {
   })
 
   app.get('/home', async () => {
-    const featured = await q<{ id: string }>(
-      `SELECT * FROM (${PRODUCT_LIST_SQL}) t WHERE in_stock ORDER BY rating DESC, review_count DESC LIMIT 8`,
-    )
-    // Same product in both arrays is a duplicate React key on every storefront row.
-    const newest = await q(
-      `SELECT * FROM (${PRODUCT_LIST_SQL}) t WHERE NOT (id = ANY($1::uuid[])) ORDER BY created_at DESC LIMIT 8`,
-      [featured.map((f) => f.id)],
-    )
-    const categories = await q(
-      `SELECT c.id, c.slug, c.name,
-              (SELECT COUNT(*)::int FROM products p WHERE p.category_id=c.id AND p.status='ACTIVE') AS product_count,
-              COALESCE(c.image_url, (SELECT url FROM product_images pi JOIN products p2 ON p2.id = pi.product_id
-                WHERE p2.category_id = c.id ORDER BY pi.sort_order LIMIT 1)) AS image
-         FROM categories c WHERE c.status='ACTIVE' AND EXISTS (SELECT 1 FROM products p3 WHERE p3.category_id=c.id AND p3.status='ACTIVE')
-        ORDER BY c.sort_order LIMIT 8`,
-    )
-    const stats = await one<{ products: number; batches: number }>(
-      `SELECT (SELECT COUNT(*)::int FROM products WHERE status='ACTIVE') AS products,
-              (SELECT COUNT(*)::int FROM batches WHERE publication_status='PUBLISHED') AS batches`,
-    )
-    return { featured, newest, categories, stats }
+    // One pass over the stock lateral: the three product lists are ranked from the same
+    // materialized base, so featured never repeats in newest and stock is read once.
+    const [slotted, categories, stats] = await Promise.all([
+      q<HomeRow>(
+        `WITH base AS MATERIALIZED (${PRODUCT_LIST_SQL} AND av.available > 0),
+         featured AS (
+           SELECT b.id, row_number() OVER (ORDER BY b.rating DESC, b.review_count DESC, b.id) AS pos
+             FROM base b ORDER BY pos LIMIT 8),
+         newest AS (
+           SELECT b.id, row_number() OVER (ORDER BY b.created_at DESC, b.id) AS pos
+             FROM base b WHERE NOT EXISTS (SELECT 1 FROM featured f WHERE f.id = b.id)
+            ORDER BY pos LIMIT 8),
+         catalog AS (
+           SELECT ranked.id, ranked.pos FROM (
+             SELECT b.id, row_number() OVER (PARTITION BY b.category_id ORDER BY b.rating DESC NULLS LAST, b.id) AS pos
+               FROM base b) ranked
+            WHERE ranked.pos <= $1)
+         SELECT 'featured' AS slot, f.pos::int AS pos, b.* FROM featured f JOIN base b ON b.id = f.id
+         UNION ALL
+         SELECT 'newest', n.pos::int, b.* FROM newest n JOIN base b ON b.id = n.id
+         UNION ALL
+         SELECT 'catalog', c.pos::int, b.* FROM catalog c JOIN base b ON b.id = c.id
+         ORDER BY slot, pos, id`,
+        [HOME_CATEGORY_LIMIT],
+      ),
+      q<Category>(
+        `SELECT c.id, c.slug, c.name,
+                (SELECT COUNT(*)::int FROM products p WHERE p.category_id=c.id AND p.status='ACTIVE') AS product_count,
+                COALESCE(c.image_url, (SELECT url FROM product_images pi JOIN products p2 ON p2.id = pi.product_id
+                  WHERE p2.category_id = c.id ORDER BY pi.sort_order LIMIT 1)) AS image
+           FROM categories c WHERE c.status='ACTIVE' AND EXISTS (SELECT 1 FROM products p3 WHERE p3.category_id=c.id AND p3.status='ACTIVE')
+          ORDER BY c.sort_order LIMIT 8`,
+      ),
+      one<{ products: number; batches: number }>(
+        `SELECT (SELECT COUNT(*)::int FROM products WHERE status='ACTIVE') AS products,
+                (SELECT COUNT(*)::int FROM batches WHERE publication_status='PUBLISHED') AS batches`,
+      ),
+    ])
+    const pick = (slot: HomeSlot): Product[] =>
+      slotted.filter((r) => r.slot === slot).map(({ slot: _slot, pos: _pos, ...product }) => product)
+    const featured = pick('featured')
+    const newest = pick('newest')
+    const candidates = pick('catalog')
+    const rows = buildHomeRows({ featured, newest, catalog: candidates, categories })
+    // Send each product once: rows reference ids, and the extra objects are only the shown ones
+    // featured and newest do not already carry.
+    const carried = new Set([...featured, ...newest].map((p) => p.id))
+    const shown = new Set([...rows.deals, ...rows.rated, ...rows.aisles.flatMap((a) => a.ids), ...rows.arrivals])
+    const catalog = candidates.filter((p) => shown.has(p.id) && !carried.has(p.id))
+    return { featured, newest, catalog, rows, categories, stats }
   })
 
   // ---------------- public trace (no auth) ----------------

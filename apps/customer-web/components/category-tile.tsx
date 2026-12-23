@@ -1,4 +1,5 @@
 import Link from 'next/link'
+import Image from 'next/image'
 import { mediaUrl } from '@/lib/config'
 import { Icon } from '@agrimarket/ui'
 
@@ -15,10 +16,13 @@ export function CategoryTile({
   count: number
 }) {
   return (
-    <Link href={href} className="group flex flex-col items-center gap-2 rounded-[var(--radius-card)] p-2 text-center hover:bg-ink-100">
-      <span className="grid aspect-square w-full max-w-28 place-items-center overflow-hidden rounded-full bg-ink-100 ring-1 ring-ink-200">
+    <Link href={href} className="group flex min-w-0 flex-col items-center gap-1 rounded-[var(--radius-card)] text-center hover:bg-ink-100 sm:gap-2 sm:p-2">
+      <span className="relative grid aspect-square w-full max-w-[60px] place-items-center overflow-hidden rounded-full bg-ink-100 ring-1 ring-ink-200 sm:max-w-28">
         {image ? (
-          <img
+          <Image
+            fill
+            sizes="(min-width: 640px) 112px, 60px"
+            unoptimized={!image.startsWith('/images/')}
             src={mediaUrl(image) ?? ''}
             alt=""
             loading="lazy"
@@ -28,7 +32,7 @@ export function CategoryTile({
           <Icon name="leaf" className="h-7 w-7 text-ink-400" />
         )}
       </span>
-      <span className="text-[13px] leading-tight font-semibold text-ink-900 group-hover:text-brand-700">{name}</span>
+      <span className="min-h-[30px] text-xs leading-tight font-semibold text-ink-900 group-hover:text-brand-700 sm:min-h-0 sm:text-[13px]">{name}</span>
       <span className="text-[11.5px] text-ink-500">{count} sản phẩm</span>
     </Link>
   )

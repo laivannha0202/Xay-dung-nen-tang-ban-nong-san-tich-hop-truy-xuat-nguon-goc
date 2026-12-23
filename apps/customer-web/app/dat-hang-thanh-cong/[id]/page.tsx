@@ -86,6 +86,7 @@ export default async function OrderSuccessPage({ params }: { params: Promise<{ i
             <p className="text-ink-700">
               {[addr.street_detail, addr.ward, addr.district, addr.province].filter(Boolean).join(', ')}
             </p>
+            {addr.note && <p className="mt-1 whitespace-pre-wrap wrap-anywhere">Ghi chú cho người bán: {addr.note}</p>}
           </div>
           <div className="rounded-lg bg-sand-50 p-3 text-sm">
             <p className="text-xs font-medium tracking-wide text-ink-500 uppercase">Thanh toán</p>

@@ -223,7 +223,7 @@ export function CreateForm({
     const form = e.currentTarget
     const raw = Object.fromEntries(new FormData(form).entries()) as Record<string, string>
     const payload: Record<string, unknown> = {}
-    const numeric = ['base_price_vnd', 'shelf_life_days', 'harvested_qty', 'area_ha', 'quantity', 'quantity_delta', 'amount_vnd', 'counted_qty',
+    const numeric = ['base_price_vnd', 'shelf_life_days', 'harvested_qty', 'area_ha', 'quantity', 'quantity_delta', 'ordered_qty', 'unit_cost_vnd', 'amount_vnd', 'counted_qty',
       'value', 'usage_limit', 'min_subtotal_vnd', 'sort_order', 'latitude', 'longitude', 'discount_percent', 'isolation_days']
     for (const [k, v] of Object.entries(raw)) {
       if (v === '') continue

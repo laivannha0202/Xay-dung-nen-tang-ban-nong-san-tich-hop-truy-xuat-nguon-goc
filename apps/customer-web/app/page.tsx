@@ -1,7 +1,8 @@
 import Link from 'next/link'
 import { serverFetch } from '@/lib/api'
 import { vnd } from '@/lib/format'
-import type { Category, HomePayload, Product, ProductList } from '@agrimarket/core'
+import { resolveHomeRows, type Category, type HomePayload } from '@agrimarket/core'
+import { DeliveryPicker } from '@/components/delivery-picker'
 import { EmptyState, Icon } from '@agrimarket/ui'
 import { ProductCard } from '@/components/product-card'
 import { CategoryTile } from '@/components/category-tile'
@@ -9,14 +10,14 @@ import { HomeHero } from '@/components/home-hero'
 import { PromoBanners } from '@/components/promo-banners'
 import { RecentlyViewedRow } from '@/components/saved-products'
 
+// The catalog is supplied by the API at runtime, which may be offline during a build.
+export const dynamic = 'force-dynamic'
+
 interface ServiceArea {
   province: { name: string }
   free_ship_threshold_vnd: number
 }
 
-/** Aisles in the order a shopper walks the store; any other category follows. */
-const AISLE_ORDER = ['trai-cay', 'rau-cu', 'nam', 'gao-ngu-coc', 'ngu-coc', 'cac-loai-dau', 'dac-san']
-const ROW_SIZE = 5
 
 const GRID = 'grid grid-cols-2 gap-x-2.5 gap-y-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6'
 
@@ -44,51 +45,31 @@ function Row({ title, hint, href, children }: { title: string; hint?: string; hr
 }
 
 export default async function HomePage() {
-  const [data, area, catalog] = await Promise.all([
-    serverFetch<HomePayload>('/home', undefined, 60),
+  const [data, area] = await Promise.all([
+    serverFetch<HomePayload>('/home'),
     serverFetch<ServiceArea>('/locations/service-area', undefined, 300),
-    serverFetch<ProductList>('/products?pageSize=100&sort=rating', undefined, 60),
   ])
   const categories: Category[] = data?.categories ?? []
   if (!data || categories.length === 0) {
     return <EmptyState title="Chưa có sản phẩm" hint="Cửa hàng đang cập nhật danh mục." icon="products" />
   }
 
-  // One product, one card: rows claim as they walk the list, so a repeat inside the same
-  // payload (or one already shown above) can never produce a duplicate React key.
-  const shown = new Set<string>()
-  const claim = (list: readonly Product[], n: number) => {
-    const picked: Product[] = []
-    for (const p of list) {
-      if (picked.length === n) break
-      if (shown.has(p.id)) continue
-      shown.add(p.id)
-      picked.push(p)
-    }
-    return picked
-  }
-
-  const products = catalog?.data ?? []
-  const deals = claim([...data.featured, ...data.newest].filter((p) => p.has_batch_promo), 4)
-  const featured = claim(data.featured, 5)
-  const aisles = [...AISLE_ORDER, ...categories.map((c) => c.slug).filter((s) => !AISLE_ORDER.includes(s))]
-    .map((slug) => ({ category: categories.find((c) => c.slug === slug), items: [] as Product[] }))
-    .filter((a) => a.category)
-  for (const aisle of aisles) {
-    aisle.items = claim(products.filter((p) => p.category_slug === aisle.category!.slug), ROW_SIZE)
-  }
-  // A row with a single card reads as a rendering bug; those products wait for the new-arrivals row.
-  const fullAisles = aisles.filter((a) => a.items.length > 1)
-  const newest = claim([...data.newest, ...products], ROW_SIZE)
+  const { deals, rated: featured, aisles, arrivals: newest } = resolveHomeRows(data)
   const freeShip = area?.free_ship_threshold_vnd ?? 500_000
 
   return (
-    <div className="space-y-8 sm:space-y-10">
+    <div className="-mt-3 space-y-4 sm:mt-0 sm:space-y-10">
+      <div className="flex items-center justify-between gap-2 text-[13px] text-ink-700 md:hidden">
+        <DeliveryPicker compact />
+        <Link href="/tim-kiem" className="inline-flex min-h-9 items-center font-semibold text-brand-700 hover:underline">
+          <Icon name="qr" className="mr-1 size-4" /> Quét tem QR
+        </Link>
+      </div>
       <HomeHero freeShipLabel={`Miễn phí giao đơn từ ${vnd(freeShip)} · ${area?.province.name ?? 'Hưng Yên'}`} />
 
       <section aria-label="Danh mục sản phẩm" className="rounded-[var(--radius-card)] bg-ink-100 px-2 py-3 sm:px-4">
         {/* Columns follow the real category count, so four departments fill the bar instead of half of it. */}
-        <div className="grid grid-cols-4 gap-1 sm:grid-cols-5 lg:grid-cols-7 xl:grid-cols-8">
+        <div className="grid grid-cols-4 gap-1 sm:grid-cols-[repeat(auto-fit,minmax(130px,1fr))]">
           {categories.slice(0, 8).map((c) => (
             <CategoryTile key={c.id} href={`/danh-muc/${c.slug}`} name={c.name} image={c.image} count={c.product_count} />
           ))}
@@ -121,8 +102,8 @@ export default async function HomePage() {
         </Row>
       )}
 
-      {fullAisles.map((a) => (
-        <Row key={a.category!.id} title={a.category!.name} href={`/danh-muc/${a.category!.slug}`}>
+      {aisles.map((a) => (
+        <Row key={a.category.id} title={a.category.name} href={`/danh-muc/${a.category.slug}`}>
           <div className={GRID}>{a.items.map((p) => <ProductCard key={p.id} product={p} />)}</div>
         </Row>
       ))}

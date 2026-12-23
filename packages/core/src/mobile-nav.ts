@@ -3,7 +3,7 @@
  * reducer (push/pop/back) can be tested without a device — see 17-mobile-navigation.test.ts.
  */
 export type Route =
-  | { name: 'products'; q?: string; category?: string }
+  | { name: 'products'; q?: string; category?: string; sort?: 'rating' | 'price_asc'; inStock?: boolean }
   | { name: 'product'; key: string }
   | { name: 'scan' }
   | { name: 'trace'; token: string }

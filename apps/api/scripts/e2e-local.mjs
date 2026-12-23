@@ -48,17 +48,19 @@ const step = (name, ok, note = '') => {
 
 const executablePath = findChromium()
 const browser = await chromium.launch(executablePath ? { executablePath } : {})
-const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
-const page = await context.newPage()
 const errors = []
-page.on('pageerror', (e) => errors.push(e.message))
-// React key/hydration complaints only reach the console, never pageerror.
-page.on('console', (m) => {
-  if (m.type() === 'error' || m.type() === 'warning') errors.push(`${m.type()}: ${m.text()}`)
-})
-page.on('response', (r) => {
-  if (r.status() >= 500) errors.push(`${r.status()} ${r.url()}`)
-})
+async function openSession() {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
+  context.on('weberror', (e) => errors.push(e.error().message))
+  context.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text())
+  })
+  context.on('response', (r) => {
+    if (r.status() === 401 || r.status() >= 500) errors.push(`${r.status()} ${r.url()}`)
+  })
+  return context.newPage()
+}
+let page = await openSession()
 
 try {
   // 1. Shop reachable -----------------------------------------------------------
@@ -74,30 +76,36 @@ try {
   await page.locator('form').getByRole('button', { name: 'Đăng nhập' }).click()
   await page.waitForURL((u) => !u.pathname.startsWith('/dang-nhap'), { timeout: 20_000 })
   step('login returns to the original QR', new URL(page.url()).pathname === qrPath, new URL(page.url()).pathname)
-  await page.locator('#cp-desc').fill('Thử gửi một khiếu nại gắn với đúng lô qua tem QR.')
-  await page.locator('#cp-photo').setInputFiles({
+  const complaint = page.locator('form:visible').filter({ hasText: 'Báo cáo vấn đề cho lô' })
+  await complaint.getByLabel('Mô tả', { exact: true }).fill('Thử gửi một khiếu nại gắn với đúng lô qua tem QR.')
+  await complaint.getByLabel('Ảnh đính kèm (JPG hoặc PNG)').setInputFiles({
     name: 'qa.png', mimeType: 'image/png',
     buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X3ioAAAAASUVORK5CYII=', 'base64'),
   })
-  await page.getByRole('button', { name: 'Gửi khiếu nại' }).click()
+  // Measure the actual file control, not the success card rendered after submission.
+  for (const width of [320, 360, 390, 414]) {
+    await page.setViewportSize({ width, height: 844 })
+    const fits = await complaint.getByLabel('Ảnh đính kèm (JPG hoặc PNG)').evaluate((input) =>
+      document.documentElement.scrollWidth <= innerWidth && input.getBoundingClientRect().right <= innerWidth,
+    )
+    step(`QR complaint fits ${width}px`, fits)
+    if (width === 390 && process.env.AGRI_E2E_EVIDENCE) {
+      await page.screenshot({ path: join(process.env.AGRI_E2E_EVIDENCE, 'readiness-web-trace-390.png'), fullPage: true })
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await complaint.getByRole('button', { name: 'Gửi khiếu nại' }).click()
   const backToTrace = page.getByRole('link', { name: 'Về trang truy xuất' })
   await backToTrace.waitFor()
   step('QR complaint with image returns to original token', (await backToTrace.getAttribute('href')) === qrPath)
-  await page.setViewportSize({ width: 390, height: 844 })
   await backToTrace.click()
-  const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)
-  step('QR trace at 390px fits the viewport', fits)
-  if (process.env.AGRI_E2E_EVIDENCE) {
-    await page.screenshot({ path: join(process.env.AGRI_E2E_EVIDENCE, 'readiness-web-trace-390.png') })
-  }
-  await page.setViewportSize({ width: 1280, height: 900 })
 
   // 3. Add an in-stock product to the cart ---------------------------------------
   const product = await (await fetch('http://127.0.0.1:4000/api/v1/products?limit=50')).json()
   const item = product.data.find((p) => p.available > 0)
   await page.goto(`${SHOP}/san-pham/${item.slug}`, { waitUntil: 'networkidle' })
   await page.getByRole('button', { name: /Thêm vào giỏ/ }).click()
-  await page.waitForURL(/gio-hang/, { timeout: 20_000 }).catch(() => {})
+  await page.getByRole('button', { name: 'Đã thêm vào giỏ' }).waitFor()
   await page.goto(`${SHOP}/gio-hang`, { waitUntil: 'networkidle' })
   const checkoutLink = page.getByRole('link', { name: /Tiến hành đặt hàng/ })
   const ok = await checkoutLink.waitFor({ timeout: 15_000 }).then(() => true).catch(() => false)
@@ -131,7 +139,8 @@ try {
   step('order confirmation rendered', /AGM-\d{4}-\d{4,}/.test(orderBody ?? ''), orderBody?.match(/AGM-\d{4}-\d{4,}/)?.[0])
 
   // 7. Admin login ---------------------------------------------------------------
-  await page.context().clearCookies()
+  // The order page still hydrates its cart. Never revoke its cookies to sign in another user.
+  page = await openSession()
   await page.goto(`${ADMIN}/dang-nhap`, { waitUntil: 'networkidle' })
   await page.fill('#email', ADMIN_USER.email)
   await page.fill('#password', ADMIN_USER.password)
@@ -178,6 +187,7 @@ try {
   await browser.close()
 }
 
+step('no browser errors, unauthorized requests or server failures', errors.length === 0)
 const bad = steps.filter((s) => !s.ok)
 if (errors.length) console.log(`\npage errors: ${[...new Set(errors)].slice(0, 5).join(' | ')}`)
 console.log(`\n${steps.length - bad.length}/${steps.length} steps passed`)

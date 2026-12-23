@@ -51,9 +51,21 @@ export interface ProductDetail extends Product {
   related?: Product[]
 }
 
+/** Which products each home row shows, by id. The API decides; the storefront only renders. */
+export interface HomeRowIds {
+  deals: string[]
+  rated: string[]
+  aisles: Array<{ slug: string; ids: string[] }>
+  arrivals: string[]
+}
+
 export interface HomePayload {
+  /** Kept for existing clients; every id here is unique across featured, newest and catalog. */
   featured: Product[]
   newest: Product[]
+  /** Only the products the rows show that featured/newest do not already carry. */
+  catalog: Product[]
+  rows: HomeRowIds
   categories: Category[]
   stats: { products: number; batches: number }
 }

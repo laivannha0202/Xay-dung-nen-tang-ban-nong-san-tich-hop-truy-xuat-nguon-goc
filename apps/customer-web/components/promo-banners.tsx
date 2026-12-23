@@ -1,19 +1,10 @@
 import Link from 'next/link'
+import Image from 'next/image'
 import { Icon } from '@agrimarket/ui'
-import type { Category } from '@agrimarket/core'
-
-/**
- * Shopping banners, each pointing at a real category that exists in the catalogue. No promo
- * claim is written here that the API cannot back up (no "giảm 50%", no fake deadlines).
- */
-const BANNERS = [
-  { slug: 'trai-cay', file: 'trai-cay.jpg', title: 'Trái cây tươi mỗi ngày', note: 'Cam sành, nhãn lồng, xoài cát — chọn lô đang bán' },
-  { slug: 'rau-cu', file: 'rau-cu.jpg', title: 'Rau củ thu hoạch trong ngày', note: 'Rau ăn lá, củ quả và nấm tươi từ nhà màng' },
-  { slug: 'dac-san', file: 'dac-san.jpg', title: 'Đặc sản Hưng Yên', note: 'Mật ong, gạo nếp, tương bần và quà biếu' },
-]
+import { CATEGORY_BANNERS, type Category } from '@agrimarket/core'
 
 export function PromoBanners({ categories }: { categories: Category[] }) {
-  const shown = BANNERS.flatMap((b) => {
+  const shown = CATEGORY_BANNERS.flatMap((b) => {
     const category = categories.find((c) => c.slug === b.slug)
     return category ? [{ ...b, category }] : []
   })
@@ -27,7 +18,9 @@ export function PromoBanners({ categories }: { categories: Category[] }) {
           href={`/danh-muc/${b.slug}`}
           className="group relative flex min-h-[132px] items-end overflow-hidden rounded-[var(--radius-card)] bg-ink-100 ring-1 ring-ink-200 sm:min-h-[168px]"
         >
-          <img
+          <Image
+            fill
+            sizes="(min-width: 1440px) 460px, (min-width: 640px) 32vw, 100vw"
             src={`/images/banners/${b.file}`}
             alt=""
             loading="lazy"

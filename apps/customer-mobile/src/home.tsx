@@ -1,14 +1,13 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Image, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import Ionicons from '@expo/vector-icons/Ionicons'
 import type { Category, HomePayload, Product, ProductList } from './types'
 import { api } from './api'
-import { useAuth } from './auth'
 import { useCart } from './cart'
 import { vnd } from './format'
-import { favourites, recentlyViewed, useMemory } from './memory'
-import { filterWards, uniqueById, type Ward } from '@agrimarket/core'
-import { imgUrl, DEMO_TRACE_TOKEN, type Nav } from './nav'
+import { favourites, useMemory } from './memory'
+import { resolveHomeRows, CATEGORY_BANNERS, filterWards, uniqueById, type Ward } from '@agrimarket/core'
+import { imgUrl, type Nav } from './nav'
 import { radius, space, theme, font, display } from './theme'
 import { useFetch } from './useFetch'
 import { BottomSheet, EmptyState, ErrorText, SearchBar } from './ui'
@@ -24,7 +23,6 @@ const SORTS = [
 type Sort = (typeof SORTS)[number]['value']
 const PAGE = 24
 
-/** Heart on the photo corner; state is per device, exactly like the website's. */
 function HeartButton({ id }: { id: string }) {
   const { favourites: ids } = useMemory()
   const on = ids.includes(id)
@@ -44,16 +42,14 @@ function HeartButton({ id }: { id: string }) {
 
 /** Two-column shop card: big photo, price, stock state, one-tap add. */
 function GridCard({ p, onOpen }: { p: Product; onOpen: () => void }) {
-  const { user } = useAuth()
   const { add } = useCart()
   const [state, setState] = useState<'idle' | 'busy' | 'done' | 'error'>('idle')
   const out = !p.in_stock || Number(p.available) <= 0
 
   async function quickAdd() {
-    if (!user) return onOpen()
     setState('busy')
     try {
-      await add(p.id, 1)
+      await add(p, 1)
       setState('done')
       setTimeout(() => setState('idle'), 1400)
     } catch {
@@ -66,7 +62,7 @@ function GridCard({ p, onOpen }: { p: Product; onOpen: () => void }) {
       <Pressable onPress={onOpen} accessibilityRole="button" accessibilityLabel={`${p.name}, ${vnd(p.base_price_vnd)} mỗi ${p.unit}`}>
         <View style={s.photoWrap}>
           {p.image ? (
-            <Image source={{ uri: imgUrl(p.image) ?? undefined }} style={s.photo} resizeMode="cover" />
+            <Image source={{ uri: imgUrl(p.image, 384) ?? undefined }} style={s.photo} resizeMode="cover" />
           ) : (
             <View style={[s.photo, s.photoFallback]}>
               <Ionicons name="leaf" size={26} color={theme.border} />
@@ -125,68 +121,96 @@ function GridCard({ p, onOpen }: { p: Product; onOpen: () => void }) {
   )
 }
 
-/** Horizontal promo rail: one compact card per discounted product. */
-function PromoCard({ p, onOpen }: { p: Product; onOpen: () => void }) {
+/** Hero copy and category banners: the same words and photos as the website home. */
+const HERO_TITLE = 'Nông sản tươi, giá tốt mỗi ngày'
+const HERO_LEAD = 'Trái cây, rau củ và đặc sản Hưng Yên chọn lọc từ nông trại đối tác — giao tận cửa trong tỉnh.'
+
+interface ServiceArea {
+  province: { name: string }
+  free_ship_threshold_vnd: number
+}
+
+
+/** Section header: title, optional hint, and "Xem tất cả" to the full list. */
+function HomeSection({ title, hint, onAll, children }: { title: string; hint?: string; onAll: () => void; children: ReactNode }) {
   return (
-    <Pressable onPress={onOpen} accessibilityRole="button" style={s.promoCard}>
-      {p.image ? (
-        <Image source={{ uri: imgUrl(p.image) ?? undefined }} style={s.promoImage} resizeMode="cover" />
-      ) : (
-        <View style={[s.promoImage, s.photoFallback]}>
-          <Ionicons name="leaf" size={20} color={theme.border} />
+    <View style={s.section}>
+      <View style={s.sectionHead}>
+        <View style={{ flexShrink: 1 }}>
+          <Text style={s.sectionTitle}>{title}</Text>
+          {hint ? <Text style={s.sectionHint}>{hint}</Text> : null}
         </View>
-      )}
-      <Text style={s.promoName} numberOfLines={1}>
-        {p.name}
-      </Text>
-      <Text style={s.promoPrice}>{vnd(p.base_price_vnd)}</Text>
-    </Pressable>
+        <Pressable onPress={onAll} accessibilityRole="button" hitSlop={6}>
+          <Text style={s.seeAll}>Xem tất cả</Text>
+        </Pressable>
+      </View>
+      {children}
+    </View>
   )
 }
 
 export function HomeScreen({ nav }: { nav: Nav }) {
-  const { data, error, reload } = useFetch<HomePayload>(() => api<HomePayload>('/home'), [])
-  const { data: wardData } = useFetch<{ data: Ward[] }>(() => api<{ data: Ward[] }>('/locations/wards'), [])
+  const { data, error, pending, reload } = useFetch<HomePayload>(() => api<HomePayload>('/home'), [])
+  const { data: area } = useFetch<ServiceArea>(() => api<ServiceArea>('/locations/service-area'), [])
+  const memory = useMemory()
+  const viewedIds = memory.viewed.slice(0, 4)
+  const viewedKey = viewedIds.join(',')
+  const { data: viewed, reload: reloadViewed } = useFetch<{ data: Product[] }>(
+    () => (viewedKey === '' ? Promise.resolve({ data: [] }) : api<{ data: Product[] }>(`/products/by-ids?ids=${viewedKey}`)),
+    [viewedKey],
+  )
+  // The ward list (~100 rows) is only needed by the picker sheet, so it loads on first open.
+  const [wardsAsked, setWardsAsked] = useState(false)
+  const { data: wardData, error: wardError, reload: retryWards } = useFetch<{ data: Ward[] } | null>(
+    () => (wardsAsked ? api<{ data: Ward[] }>('/locations/wards') : Promise.resolve(null)),
+    [wardsAsked],
+  )
   const wards = wardData?.data ?? null
   const [ward, setWard] = useState('Hưng Yên')
   const [sheet, setSheet] = useState(false)
   const [q, setQ] = useState('')
-  const [spinning, setSpinning] = useState(false)
+  // The spinner follows the real /home load, not a timer, so stock shown is the refreshed stock.
+  const [pulling, setPulling] = useState(false)
+  useEffect(() => {
+    if (!pending) setPulling(false)
+  }, [pending])
 
-  const featureData = data?.featured ?? []
-  const newestData = data?.newest ?? []
   const categories = data?.categories ?? []
-  // The API may repeat a product across featured/newest; a repeat is a duplicate React key.
-  const featured = uniqueById(featureData)
-  const newest = uniqueById(newestData)
-
-  const promos = featured.filter((p) => p.has_batch_promo)
-
-  /** Products grouped by category, only for categories that actually have stock on the home payload. */
-  const byCategory = useMemo(() => {
-    const all = uniqueById([...featured, ...newest])
-    return categories
-      .map((c) => ({ category: c, items: all.filter((p) => p.category_slug === c.slug || p.category_id === c.id) }))
-      .filter((g) => g.items.length > 0)
-  }, [categories, featured, newest])
-
+  const rows = useMemo(() => resolveHomeRows(data), [data])
+  const hasProducts = rows.deals.length + rows.rated.length + rows.aisles.length + rows.arrivals.length > 0
+  const viewedById = new Map((viewed?.data ?? []).map((p) => [p.id, p] as const))
+  const viewedRows = viewedIds.flatMap((id) => {
+    const p = viewedById.get(id)
+    return p ? [p] : []
+  })
+  const banners = CATEGORY_BANNERS.flatMap((b) => {
+    const category = categories.find((c) => c.slug === b.slug)
+    return category ? [{ ...b, category }] : []
+  })
+  const freeShipLabel = `Miễn phí giao đơn từ ${vnd(area?.free_ship_threshold_vnd ?? 500_000)} · ${area?.province.name ?? 'Hưng Yên'}`
   const shownWards = useMemo(() => (wards ? filterWards(wards, q) : []), [wards, q])
 
   const refresh = () => {
-    setSpinning(true)
+    setPulling(true)
     reload()
-    setTimeout(() => setSpinning(false), 400)
+    reloadViewed()
   }
+  const openProducts = (category?: string) => nav.push({ name: 'products', category })
+  const card = (p: Product) => <GridCard key={p.id} p={p} onOpen={() => nav.push({ name: 'product', key: p.slug })} />
 
   return (
     <ScrollView
       style={s.screen}
-      refreshControl={<RefreshControl refreshing={spinning} onRefresh={refresh} tintColor={theme.primary} />}
+      contentContainerStyle={s.homeContent}
+      refreshControl={<RefreshControl refreshing={pulling} onRefresh={refresh} tintColor={theme.primary} />}
       keyboardShouldPersistTaps="handled"
     >
       <View style={s.topRow}>
         <Pressable
-          onPress={() => setSheet(true)}
+          onPress={() => {
+            setWardsAsked(true)
+            setSheet(true)
+          }}
           accessibilityRole="button"
           accessibilityLabel="Chọn xã/phường giao hàng"
           style={s.location}
@@ -198,101 +222,131 @@ export function HomeScreen({ nav }: { nav: Nav }) {
           <Ionicons name="chevron-down" size={14} color={theme.muted} />
         </Pressable>
         <Pressable
-          onPress={() => nav.push({ name: 'trace', token: DEMO_TRACE_TOKEN })}
+          onPress={() => nav.push({ name: 'scan' })}
           accessibilityRole="button"
-          accessibilityLabel="Tra cứu tem truy xuất"
+          accessibilityLabel="Quét mã QR tem truy xuất"
           hitSlop={6}
           style={s.traceLink}
         >
           <Ionicons name="qr-code-outline" size={14} color={theme.primary} />
-          <Text style={s.traceLinkText}>Tem QR</Text>
+          <Text style={s.traceLinkText}>Quét tem QR</Text>
         </Pressable>
       </View>
 
-      <Pressable style={s.banner} onPress={() => nav.push({ name: 'products' })} accessibilityRole="button" accessibilityLabel="Mua sắm nông sản tươi">
-        <Image source={{ uri: imgUrl('/images/banners/hero-produce.jpg') ?? undefined }} style={s.bannerArt} resizeMode="cover" />
-        <View style={s.bannerBody}>
-          <Text style={s.bannerTitle}>Nông sản tươi, giá tốt mỗi ngày</Text>
-          <View style={s.bannerBtn}>
-            <Text style={s.bannerBtnText}>Mua ngay</Text>
+      <View style={s.hero}>
+        <Image
+          source={{ uri: imgUrl('/images/banners/hero-produce.jpg') ?? undefined }}
+          style={StyleSheet.absoluteFill}
+          resizeMode="cover"
+          accessibilityLabel="Trái cây và rau củ tươi bày trên bàn gỗ sáng màu"
+        />
+        <View style={s.heroBody}>
+          <Text style={s.heroPill}>{freeShipLabel}</Text>
+          <Text style={s.heroTitle}>{HERO_TITLE}</Text>
+          <Text style={s.heroLead}>{HERO_LEAD}</Text>
+          <View style={s.heroActions}>
+            <Pressable onPress={() => openProducts()} accessibilityRole="button" style={s.heroBuy}>
+              <Text style={s.heroBuyText}>Mua ngay</Text>
+              <Ionicons name="chevron-forward" size={14} color="#182230" />
+            </Pressable>
+            <Pressable onPress={() => openProducts('dac-san')} accessibilityRole="button" style={s.heroGhost}>
+              <Text style={s.heroGhostText}>Đặc sản Hưng Yên</Text>
+            </Pressable>
           </View>
         </View>
-      </Pressable>
+      </View>
 
       <ErrorText message={error} />
 
       {categories.length > 0 && (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.catRow}>
+        <View style={s.catRow}>
           {categories.map((c) => (
-            <Pressable
-              key={c.slug}
-              onPress={() => nav.push({ name: 'products', category: c.slug })}
-              accessibilityRole="button"
-              style={s.catTile}
-            >
+            <Pressable key={c.slug} onPress={() => openProducts(c.slug)} accessibilityRole="button" style={s.catTile}>
               {c.image ? (
-                <Image source={{ uri: imgUrl(c.image) ?? undefined }} style={s.catImage} resizeMode="cover" />
+                <Image source={{ uri: imgUrl(c.image, 128) ?? undefined }} style={s.catImage} resizeMode="cover" />
               ) : (
                 <View style={[s.catImage, s.photoFallback]}>
                   <Ionicons name="leaf" size={20} color={theme.border} />
                 </View>
               )}
-              <Text style={s.catName} numberOfLines={1}>
-                {c.name}
-              </Text>
+              <Text style={s.catName}>{c.name}</Text>
+              <Text style={s.catCount}>{c.product_count} sản phẩm</Text>
             </Pressable>
           ))}
-        </ScrollView>
-      )}
-
-      {promos.length > 0 && (
-        <View style={s.section}>
-          <Text style={s.sectionTitle}>Ưu đãi hôm nay</Text>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.promoRow}>
-            {promos.map((p) => (
-              <PromoCard key={p.id} p={p} onOpen={() => nav.push({ name: 'product', key: p.slug })} />
-            ))}
-          </ScrollView>
         </View>
       )}
 
-      {featured.length === 0 && (
-        <EmptyState title="Chưa có sản phẩm nào đang mở bán." hint="Quay lại sau khi lô mới được công bố." />
-      )}
-
-      {byCategory.map((g) => (
-        <View key={g.category.slug} style={s.section}>
-          <View style={s.sectionHead}>
-            <Text style={s.sectionTitle}>{g.category.name}</Text>
+      {banners.length > 0 && (
+        <View style={s.bannerStack}>
+          {banners.map((b) => (
             <Pressable
-              onPress={() => nav.push({ name: 'products', category: g.category.slug })}
+              key={b.slug}
+              onPress={() => openProducts(b.slug)}
               accessibilityRole="button"
+              accessibilityLabel={`${b.title}, ${b.category.product_count} sản phẩm`}
+              style={s.catBanner}
             >
-              <Text style={s.seeAll}>Xem tất cả</Text>
+              <Image source={{ uri: imgUrl(`/images/banners/${b.file}`) ?? undefined }} style={StyleSheet.absoluteFill} resizeMode="cover" />
+              <View style={s.catBannerBody}>
+                <Text style={s.catBannerTitle}>{b.title}</Text>
+                <Text style={s.catBannerNote}>
+                  {b.note}
+                </Text>
+                <Text style={s.catBannerCount}>{b.category.product_count} sản phẩm ›</Text>
+              </View>
             </Pressable>
-          </View>
-          <View style={s.grid}>
-            {g.items.slice(0, 4).map((p) => (
-              <GridCard key={p.id} p={p} onOpen={() => nav.push({ name: 'product', key: p.slug })} />
-            ))}
-          </View>
+          ))}
         </View>
+      )}
+
+      {viewedRows.length > 0 && (
+        <HomeSection title="Đã xem gần đây" onAll={() => nav.push({ name: 'saved', kind: 'viewed' })}>
+          <View style={s.grid}>{viewedRows.map(card)}</View>
+        </HomeSection>
+      )}
+
+      {rows.deals.length > 0 && (
+        <View style={s.dealBox}>
+          <Text style={s.dealTitle}>Ưu đãi hôm nay</Text>
+          <Text style={s.dealLead}>Giá tốt cho lô sắp hết hạn dùng — số lượng có hạn.</Text>
+          <View style={s.grid}>{rows.deals.map(card)}</View>
+          <Pressable onPress={() => nav.push({ name: 'products', sort: 'price_asc', inStock: true })} accessibilityRole="button" style={s.dealMore}>
+            <Text style={s.dealMoreText}>Xem thêm ưu đãi</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {rows.rated.length > 0 && (
+        <HomeSection title="Khách đánh giá cao" hint="Theo điểm đánh giá thật" onAll={() => nav.push({ name: 'products', sort: 'rating' })}>
+          <View style={s.grid}>{rows.rated.map(card)}</View>
+        </HomeSection>
+      )}
+
+      {rows.aisles.map((a) => (
+        <HomeSection key={a.category.id} title={a.category.name} onAll={() => openProducts(a.category.slug)}>
+          <View style={s.grid}>{a.items.map(card)}</View>
+        </HomeSection>
       ))}
 
-      {byCategory.length === 0 && featured.length > 0 && (
-        <View style={s.section}>
-          <Text style={s.sectionTitle}>Nổi bật</Text>
-          <View style={s.grid}>
-            {featured.slice(0, 8).map((p) => (
-              <GridCard key={p.id} p={p} onOpen={() => nav.push({ name: 'product', key: p.slug })} />
-            ))}
-          </View>
-        </View>
+      {rows.arrivals.length > 0 && (
+        <HomeSection title="Mới về cửa hàng" onAll={() => openProducts()}>
+          <View style={s.grid}>{rows.arrivals.map(card)}</View>
+        </HomeSection>
+      )}
+
+      {!hasProducts && data && (
+        <EmptyState title="Chưa có sản phẩm nào đang mở bán." hint="Quay lại sau khi lô mới được công bố." />
       )}
 
       <BottomSheet open={sheet} onClose={() => setSheet(false)} title="Chọn xã/phường nhận hàng">
         <SearchBar value={q} onChangeText={setQ} onSubmit={() => undefined} />
-        <Text style={s.muted}>{wards ? `${shownWards.length} xã/phường` : 'Đang tải 104 xã/phường…'}</Text>
+        {wardError && !wards ? (
+          <Pressable onPress={retryWards} accessibilityRole="button">
+            <Text style={s.muted}>Không tải được danh sách xã/phường. Thử lại</Text>
+          </Pressable>
+        ) : (
+          <Text style={s.muted}>{wards ? `${shownWards.length} xã/phường` : 'Đang tải xã/phường…'}</Text>
+        )}
         <View>
           {shownWards.map((w) => (
             <Pressable
@@ -323,8 +377,10 @@ export function HomeScreen({ nav }: { nav: Nav }) {
  * price range, in-stock only, five sort orders, clear-all and an honest empty state.
  * Filters are not applied until "Áp dụng", so the list never refetches on every keystroke.
  */
-export function ProductListScreen({ nav, q, category }: { nav: Nav; q?: string; category?: string }) {
-  const initial = { q: q ?? '', category: category ?? '', min: '', max: '', inStock: false, sort: 'newest' as Sort }
+export function ProductListScreen({ nav, q, category, sort = 'newest', inStock = false }: {
+  nav: Nav; q?: string; category?: string; sort?: Sort; inStock?: boolean
+}) {
+  const initial = { q: q ?? '', category: category ?? '', min: '', max: '', inStock, sort }
   const [applied, setApplied] = useState(initial)
   const [draft, setDraft] = useState(initial)
   const [term, setTerm] = useState(q ?? '')
@@ -527,7 +583,6 @@ export function ProductListScreen({ nav, q, category }: { nav: Nav; q?: string; 
   )
 }
 
-/** Favourites / recently viewed: the device holds the ids, the API holds today's price and stock. */
 export function SavedScreen({ nav, kind }: { nav: Nav; kind: 'favourites' | 'viewed' }) {
   const memory = useMemory()
   const ids = kind === 'favourites' ? memory.favourites : memory.viewed
@@ -535,7 +590,6 @@ export function SavedScreen({ nav, kind }: { nav: Nav; kind: 'favourites' | 'vie
     () => (ids.length === 0 ? Promise.resolve({ data: [] }) : api<{ data: Product[] }>(`/products/by-ids?ids=${ids.join(',')}`)),
     [ids.join(',')],
   )
-  // Keep the device's own order: most wanted / most recent first; products gone from sale drop out.
   const byId = new Map((data?.data ?? []).map((p) => [p.id, p]))
   const rows = ids.map((id) => byId.get(id)).filter((p): p is Product => !!p)
 
@@ -544,8 +598,8 @@ export function SavedScreen({ nav, kind }: { nav: Nav; kind: 'favourites' | 'vie
       <Text style={s.h1}>{kind === 'favourites' ? 'Sản phẩm yêu thích' : 'Đã xem gần đây'}</Text>
       <Text style={s.muted}>
         {kind === 'favourites'
-          ? 'Lưu trên thiết bị này. Giá và tồn kho lấy mới mỗi lần mở.'
-          : 'Danh sách lưu trên thiết bị này; giá và tồn kho luôn lấy mới từ cửa hàng.'}
+          ? 'Đồng bộ theo tài khoản khi đăng nhập. Giá và tồn kho lấy mới mỗi lần mở.'
+          : 'Đồng bộ theo tài khoản khi đăng nhập; giá và tồn kho luôn lấy mới từ cửa hàng.'}
       </Text>
       <ErrorText message={error} />
       {rows.length === 0 ? (
@@ -577,43 +631,73 @@ const s = StyleSheet.create({
   locValue: { fontSize: 13, fontFamily: font[600], color: theme.text },
   traceLink: { flexDirection: 'row', alignItems: 'center', gap: 3, marginLeft: 'auto' },
   traceLinkText: { fontSize: 12, fontFamily: font[600], color: theme.primary },
-  banner: {
-    borderRadius: radius.xl,
-    overflow: 'hidden',
-    backgroundColor: theme.primary,
-    height: 150,
-    justifyContent: 'flex-end',
+  homeContent: { paddingHorizontal: 12, paddingTop: space.md, paddingBottom: space.xxl, gap: space.lg },
+  hero: { borderRadius: radius.xl, overflow: 'hidden', backgroundColor: theme.primaryDark, minHeight: 200 },
+  heroBody: { flex: 1, padding: space.lg, gap: space.sm, justifyContent: 'center', backgroundColor: 'rgba(24,34,48,0.55)' },
+  heroPill: {
+    alignSelf: 'flex-start',
+    fontSize: 12,
+    fontFamily: font[600],
+    color: theme.white,
+    backgroundColor: 'rgba(255,255,255,0.16)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.45)',
+    borderRadius: radius.pill,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
   },
-  bannerArt: { position: 'absolute', top: 0, left: 0, width: '100%', height: '100%' },
-  bannerBody: {
-    padding: space.md,
-    gap: space.sm,
-    alignItems: 'flex-start',
-    backgroundColor: 'rgba(24,34,48,0.55)',
-  },
-  bannerTitle: { fontSize: 17, lineHeight: 22, color: theme.white, fontFamily: display, letterSpacing: -0.2 },
-  bannerBtn: {
+  heroTitle: { fontSize: 26, lineHeight: 31, color: theme.white, fontFamily: display, letterSpacing: -0.4 },
+  heroLead: { fontSize: 13.5, lineHeight: 20, color: 'rgba(255,255,255,0.85)', fontFamily: font[400] },
+  heroActions: { flexDirection: 'row', flexWrap: 'wrap', gap: space.sm, marginTop: 4 },
+  heroBuy: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
     backgroundColor: theme.buy,
     borderRadius: radius.sm,
-    paddingHorizontal: 14,
-    paddingVertical: 7,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
   },
-  bannerBtnText: { fontSize: 13, fontFamily: font[700], color: '#182230' },
+  heroBuyText: { fontSize: 14, fontFamily: font[700], color: '#182230' },
+  heroGhost: {
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.5)',
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    borderRadius: radius.sm,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  heroGhostText: { fontSize: 14, fontFamily: font[600], color: theme.white },
   muted: { fontSize: 13, color: theme.muted, fontFamily: font[400] },
   section: { gap: space.sm },
-  sectionHead: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between' },
+  sectionHead: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', gap: space.sm },
   sectionTitle: { fontSize: 17, color: theme.text, fontFamily: display, letterSpacing: -0.2 },
+  sectionHint: { fontSize: 12, color: theme.muted, fontFamily: font[400] },
   seeAll: { fontSize: 12.5, color: theme.primary, fontFamily: font[600] },
-  catRow: { gap: space.md, paddingRight: space.md },
-  catTile: { width: 68, gap: 5, alignItems: 'center' },
-  catImage: { width: 56, height: 56, borderRadius: 28, backgroundColor: theme.ivory },
+  catRow: { flexDirection: 'row', flexWrap: 'wrap', paddingVertical: space.md, backgroundColor: theme.ivory, borderRadius: radius.lg },
+  catTile: { width: '25%', gap: 4, alignItems: 'center' },
+  catCount: { fontSize: 11.5, fontFamily: font[400], color: theme.muted },
+  catImage: { width: 60, height: 60, borderRadius: 30, backgroundColor: theme.ivory },
   photoFallback: { alignItems: 'center', justifyContent: 'center' },
-  catName: { fontSize: 11.5, fontFamily: font[500], color: theme.text, textAlign: 'center' },
-  promoRow: { gap: space.sm, paddingRight: space.md },
-  promoCard: { width: 108, gap: 4 },
-  promoImage: { width: 108, height: 108, borderRadius: radius.md, backgroundColor: theme.ivory },
-  promoName: { fontSize: 12, fontFamily: font[500], color: theme.text },
-  promoPrice: { fontSize: 13, fontFamily: font[700], color: theme.text },
+  catName: { fontSize: 12, lineHeight: 15, minHeight: 30, fontFamily: font[500], color: theme.text, textAlign: 'center' },
+  bannerStack: { gap: space.sm },
+  catBanner: { height: 120, borderRadius: radius.lg, overflow: 'hidden', justifyContent: 'flex-end', backgroundColor: theme.ivory },
+  catBannerBody: { padding: space.md, gap: 2, backgroundColor: 'rgba(24,34,48,0.5)' },
+  catBannerTitle: { fontSize: 15, lineHeight: 20, color: theme.white, fontFamily: display },
+  catBannerNote: { fontSize: 11.5, color: 'rgba(255,255,255,0.85)', fontFamily: font[400] },
+  catBannerCount: { fontSize: 12, color: theme.white, fontFamily: font[600], marginTop: 2 },
+  dealBox: {
+    backgroundColor: '#FFF7ED',
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: '#FED7AA',
+    padding: space.md,
+    gap: space.sm,
+  },
+  dealTitle: { fontSize: 17, color: '#9A3412', fontFamily: display, letterSpacing: -0.2 },
+  dealLead: { fontSize: 12.5, color: theme.text, fontFamily: font[400] },
+  dealMore: { alignSelf: 'center', paddingHorizontal: 16, paddingVertical: 8 },
+  dealMoreText: { fontSize: 13, color: '#9A3412', fontFamily: font[600] },
   grid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', rowGap: space.md },
   card: {
     width: '48.5%',

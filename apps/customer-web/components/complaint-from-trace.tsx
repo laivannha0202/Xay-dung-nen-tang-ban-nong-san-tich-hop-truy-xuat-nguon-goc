@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import Link from 'next/link'
 import { api, ApiFailure } from '@/lib/api'
 import { Alert, Icon } from '@agrimarket/ui'
@@ -18,6 +18,7 @@ const TYPES = [
  * from the QR the shopper scanned, never guessed.
  */
 export function ComplaintFromTrace({ batchId, batchCode, token }: { batchId: string; batchCode: string; token: string }) {
+  const fieldId = useId()
   const [type, setType] = useState<string>('SUSPECTED_FAKE')
   const [description, setDescription] = useState('')
   const [busy, setBusy] = useState(false)
@@ -73,15 +74,15 @@ export function ComplaintFromTrace({ batchId, batchCode, token }: { batchId: str
     <form onSubmit={submit} className="card-pad space-y-3">
       <h2 className="text-base font-semibold text-ink-900">Báo cáo vấn đề cho lô {batchCode}</h2>
       <div>
-        <label className="label" htmlFor="cp-type">Loại vấn đề</label>
-        <select id="cp-type" className="select" value={type} onChange={(e) => setType(e.target.value)}>
+        <label className="label" htmlFor={`${fieldId}-type`}>Loại vấn đề</label>
+        <select id={`${fieldId}-type`} className="select" value={type} onChange={(e) => setType(e.target.value)}>
           {TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
         </select>
       </div>
       <div>
-        <label className="label" htmlFor="cp-desc">Mô tả</label>
+        <label className="label" htmlFor={`${fieldId}-desc`}>Mô tả</label>
         <textarea
-          id="cp-desc"
+          id={`${fieldId}-desc`}
           className="input"
           rows={3}
           minLength={10}
@@ -94,8 +95,8 @@ export function ComplaintFromTrace({ batchId, batchCode, token }: { batchId: str
         <p className="hint">Càng chi tiết càng giúp bộ phận hỗ trợ xử lý nhanh.</p>
       </div>
       <div>
-        <label className="label" htmlFor="cp-photo">Ảnh đính kèm (JPG hoặc PNG)</label>
-        <input id="cp-photo" type="file" accept="image/jpeg,image/png" disabled={busy}
+        <label className="label" htmlFor={`${fieldId}-photo`}>Ảnh đính kèm (JPG hoặc PNG)</label>
+        <input id={`${fieldId}-photo`} className="block w-full min-w-0 max-w-full text-sm file:mr-2 file:rounded-lg file:bg-brand-50 file:px-3 file:py-2 file:text-brand-700" type="file" accept="image/jpeg,image/png" disabled={busy}
           onChange={(e) => setPhoto(e.currentTarget.files?.[0] ?? null)} />
       </div>
       {error && <Alert tone="danger"><span role="alert">{error}</span></Alert>}

@@ -5,3 +5,12 @@
 @source '../components';
 @source '../app';
 @source '../../../packages/ui/src';
+
+@media (width < 40rem) {
+  html {
+    scroll-padding-block: 7.5rem calc(4rem + env(safe-area-inset-bottom));
+  }
+  body {
+    padding-bottom: calc(61px + env(safe-area-inset-bottom));
+  }
+}

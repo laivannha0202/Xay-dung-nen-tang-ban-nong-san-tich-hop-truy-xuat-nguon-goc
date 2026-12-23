@@ -66,6 +66,7 @@ export async function allocationStrategy(c: Tx | null): Promise<'FIFO' | 'FEFO'>
 }
 
 interface StockRow {
+  product_id: string
   warehouse_id: string
   batch_id: string
   batch_code: string
@@ -75,23 +76,22 @@ interface StockRow {
 }
 
 /**
- * Plans batch allocation for one product. P1 = FIFO by earliest stock receipt
+ * Reads all lines in one lock order. P1 = FIFO by earliest stock receipt
  * (code as tie-break); P2 = FEFO by expiry. Always filters sellable batches first.
  * With `lock`, rows are locked for update inside the caller's transaction.
  */
-async function planProduct(
+async function stockByProduct(
   c: Tx,
-  productId: string,
-  quantity: number,
+  productIds: string[],
   strategy: 'FIFO' | 'FEFO',
-  lock = true,
-): Promise<StockRow[]> {
+  lock: boolean,
+) {
   const order = strategy === 'FEFO'
     ? 'b.expiry_date ASC, b.code ASC'
     : 'i.received_at ASC NULLS LAST, b.code ASC'
   const rows = await txq<StockRow>(
     c,
-    `SELECT i.warehouse_id, i.batch_id, b.code AS batch_code, b.expiry_date,
+    `SELECT b.product_id, i.warehouse_id, i.batch_id, b.code AS batch_code, b.expiry_date,
             (i.on_hand_qty - i.reserved_qty) AS available,
             COALESCE(bp.discount_percent, 0) AS discount_percent
        FROM inventory i
@@ -100,15 +100,18 @@ async function planProduct(
        LEFT JOIN batch_promotions bp
               ON bp.batch_id = b.id AND bp.status = 'ACTIVE'
              AND now() BETWEEN bp.starts_at AND bp.ends_at
-     WHERE b.product_id = $1 AND ${SELLABLE_SQL}
-      ORDER BY ${order}
+     WHERE b.product_id = ANY($1::uuid[]) AND ${SELLABLE_SQL}
+      ORDER BY b.product_id, ${order}, i.warehouse_id
       ${lock ? 'FOR UPDATE OF i' : ''}`,
-    [productId],
+    [productIds],
   )
-  const needed = roundQty(quantity)
-  const total = rows.reduce((s, r) => s + r.available, 0)
-  if (total < needed) return []
-  return rows
+  const grouped = new Map<string, StockRow[]>()
+  for (const row of rows) {
+    const group = grouped.get(row.product_id)
+    if (group) group.push(row)
+    else grouped.set(row.product_id, [row])
+  }
+  return grouped
 }
 
 export interface PricedItem {
@@ -129,48 +132,35 @@ export async function buildQuote(
   promotionCode: string | null,
   lock = true,
 ): Promise<Quote> {
+  const ids = items.map((item) => item.product_id.toLowerCase())
+  if (new Set(ids).size !== ids.length) throw errors.invalid('Mỗi sản phẩm chỉ được có một dòng trong giỏ hàng.')
   const strategy = await allocationStrategy(c)
   if (lock) {
-    // Lock batches before inventory. Re-read eligibility in planProduct after any wait.
-    await txq(c, `SELECT id FROM batches WHERE product_id=ANY($1::uuid[]) ORDER BY id FOR SHARE`,
-      [items.map((item) => item.product_id)])
+    // Lock batches before inventory and re-read eligibility after any wait.
+    await txq(c, `SELECT id FROM batches WHERE product_id=ANY($1::uuid[]) ORDER BY id FOR SHARE`, [ids])
   }
+  const products = await txq<{
+    id: string; sku: string; name: string; unit: string; base_price_vnd: number; status: string
+  }>(c, `SELECT id, sku, name, unit, base_price_vnd, status FROM products WHERE id = ANY($1::uuid[]) ORDER BY id
+         ${lock ? 'FOR SHARE' : ''}`, [ids])
+  if (products.length !== ids.length) throw errors.invalid('Sản phẩm không tồn tại trong giỏ hàng.')
+  const quantities = new Map(items.map((item, index) => [ids[index]!, item.quantity]))
+  const available = await stockByProduct(c, ids, strategy, lock)
   const lines: PlannedLine[] = []
   const shortages: { product_name: string; requested: number; available: number }[] = []
 
-  for (const item of items) {
-    const product = await txq<{
-      id: string; sku: string; name: string; unit: string; base_price_vnd: number; status: string
-    }>(c, `SELECT id, sku, name, unit, base_price_vnd, status FROM products WHERE id = $1`, [
-      item.product_id,
-    ])
-    const p = product[0]
-    if (!p) throw errors.invalid('Sản phẩm không tồn tại trong giỏ hàng.')
+  for (const p of products) {
+    const quantity = quantities.get(p.id)!
+    if (roundQty(quantity) === 0) throw errors.invalid('Số lượng quá nhỏ.')
     if (p.status !== 'ACTIVE') {
       throw errors.conflict('PRODUCT_UNAVAILABLE', `Sản phẩm "${p.name}" đã ngừng kinh doanh.`)
     }
-    if (!quantityAllowed(p.unit, item.quantity)) {
+    if (!quantityAllowed(p.unit, quantity)) {
       throw errors.invalid(`Số lượng "${p.name}" phải là bội số nguyên theo ${p.unit} (hoặc dùng kg).`)
     }
 
-    const stock = await planProduct(c, p.id, item.quantity, strategy, lock)
-    if (stock.length === 0) {
-      const avail = await txq<{ available: number }>(
-        c,
-        `SELECT COALESCE(SUM(i.on_hand_qty - i.reserved_qty),0) AS available
-           FROM inventory i JOIN batches b ON b.id = i.batch_id JOIN products p ON p.id = b.product_id
-          WHERE b.product_id = $1 AND ${SELLABLE_SQL}`,
-        [p.id],
-      )
-      shortages.push({
-        product_name: p.name,
-        requested: item.quantity,
-        available: Math.max(0, avail[0]?.available ?? 0),
-      })
-      continue
-    }
-
-    let remaining = roundQty(item.quantity)
+    const stock = available.get(p.id) ?? []
+    let remaining = roundQty(quantity)
     const allocations: PlannedAllocation[] = []
     for (const s of stock) {
       if (remaining <= 0) break
@@ -191,7 +181,7 @@ export async function buildQuote(
       remaining = roundQty(remaining - take)
     }
     if (remaining > 0) {
-      shortages.push({ product_name: p.name, requested: item.quantity, available: item.quantity - remaining })
+      shortages.push({ product_name: p.name, requested: quantity, available: roundQty(quantity - remaining) })
       continue
     }
 
@@ -200,7 +190,7 @@ export async function buildQuote(
       sku: p.sku,
       product_name: p.name,
       unit: p.unit,
-      quantity: roundQty(item.quantity),
+      quantity: roundQty(quantity),
       unit_price_vnd: p.base_price_vnd,
       total_vnd: allocations.reduce((s, a) => s + (roundVnd(a.qty * a.unit_price_vnd) - a.discount_vnd), 0),
       allocations,
@@ -234,7 +224,7 @@ export async function buildQuote(
   const total = Math.max(0, subtotal - promotionDiscount) + shipFee
   // The version changes whenever any money-bearing input changes — including which voucher
   // was applied, so swapping a voucher of equal value still forces a confirm against it.
-  const version = quoteVersion({ subtotal, promotionDiscount, shipFee, total, promotionId: promotion?.id ?? null })
+  const version = quoteVersion({ lines, subtotal, promotionDiscount, shipFee, total, promotionId: promotion?.id ?? null })
 
   return {
     lines,
@@ -248,15 +238,21 @@ export async function buildQuote(
   }
 }
 
-export function quoteVersion(t: {
+function quoteVersion(t: {
+  lines: PlannedLine[]
   subtotal: number
   promotionDiscount: number
   shipFee: number
   total: number
   promotionId?: string | null
 }): string {
-  return createHash('sha256')
-    .update(`${t.subtotal}|${t.promotionDiscount}|${t.shipFee}|${t.total}|${t.promotionId ?? ''}`)
+  // Equal totals must not allow a different basket or a different advertised lot.
+  const hash = createHash('sha256')
+  for (const line of t.lines) {
+    hash.update(`${line.product_id}:${line.quantity}:${line.unit_price_vnd}|`)
+    for (const lot of line.allocations) hash.update(`${lot.batch_id}:${lot.qty}:${lot.discount_vnd}|`)
+  }
+  return hash.update(`${t.subtotal}|${t.promotionDiscount}|${t.shipFee}|${t.total}|${t.promotionId ?? ''}`)
     .digest('hex')
     .slice(0, 32)
 }

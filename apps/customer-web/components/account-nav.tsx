@@ -1,8 +1,10 @@
 'use client'
 
+import { useState } from 'react'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { Icon, type IconName } from '@agrimarket/ui'
+import { api } from '@/lib/api'
 
 const LINKS: { href: string; label: string; icon: IconName }[] = [
   { href: '/tai-khoan', label: 'Tổng quan', icon: 'dashboard' },
@@ -18,9 +20,14 @@ const LINKS: { href: string; label: string; icon: IconName }[] = [
 /** Section switcher for every account page; scrolls on narrow screens instead of wrapping. */
 export function AccountNav() {
   const pathname = usePathname()
+  // The overview is the narrow menu itself (as in the mobile app), so its tab bar only shows from sm up.
+  const overview = pathname === '/tai-khoan'
 
   return (
-    <nav aria-label="Khu vực tài khoản" className="-mx-3 overflow-x-auto border-b border-ink-200 px-3 sm:mx-0 sm:overflow-visible sm:px-0">
+    <nav
+      aria-label="Khu vực tài khoản"
+      className={`-mx-3 overflow-x-auto border-b border-ink-200 px-3 sm:mx-0 sm:overflow-visible sm:px-0 ${overview ? 'hidden sm:block' : ''}`}
+    >
       <ul className="flex gap-1">
         {LINKS.map((l) => {
           // Detail routes (`/don-hang/[id]`) keep their section tab lit.
@@ -44,6 +51,29 @@ export function AccountNav() {
         })}
       </ul>
     </nav>
+  )
+}
+
+/** Sign-out from the account overview; same core client as the mobile app (sends the CSRF header). */
+export function AccountLogout() {
+  const [failed, setFailed] = useState(false)
+  async function logout() {
+    try {
+      await api('/auth/logout', { method: 'POST' })
+      window.location.replace('/')
+    } catch {
+      setFailed(true)
+    }
+  }
+
+  return (
+    <>
+      <button type="button" onClick={logout} className="btn-secondary w-full justify-center gap-2 text-rose-700">
+        <Icon name="logout" className="h-4 w-4" />
+        Đăng xuất
+      </button>
+      {failed && <p role="alert" className="text-sm text-rose-700">Chưa đăng xuất được. Vui lòng kiểm tra kết nối và thử lại.</p>}
+    </>
   )
 }
 

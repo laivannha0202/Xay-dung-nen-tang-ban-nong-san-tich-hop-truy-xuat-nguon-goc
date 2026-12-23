@@ -1,6 +1,5 @@
 'use client'
 
-import { useState } from 'react'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { BrandLogo, Icon } from '@agrimarket/ui'
@@ -9,10 +8,23 @@ import { DeliveryPicker } from '@/components/delivery-picker'
 import { SearchBox } from '@/components/search-box'
 import type { SessionUser } from '@/lib/session'
 
-const API = process.env.NEXT_PUBLIC_API_BASE ?? 'http://localhost:4000/api/v1'
+const TABS = [
+  { href: '/', label: 'Trang chủ', icon: 'home' },
+  { href: '/san-pham', label: 'Danh mục', icon: 'categories' },
+  { href: '/gio-hang', label: 'Giỏ hàng', icon: 'cart' },
+  { href: '/tai-khoan/don-hang', label: 'Đơn hàng', icon: 'orders' },
+  { href: '/tai-khoan', label: 'Tài khoản', icon: 'user' },
+] as const
+
+function currentTab(path: string) {
+  if (path.startsWith('/tai-khoan/don-hang') || path.startsWith('/dat-hang-thanh-cong')) return 'orders'
+  if (path === '/gio-hang' || path === '/thanh-toan') return 'cart'
+  if (/^\/(san-pham|danh-muc|uu-dai)(\/|$)/.test(path)) return 'categories'
+  if (/^\/(tai-khoan|dang-nhap|dang-ky|doi-mat-khau|yeu-thich|da-xem)(\/|$)/.test(path)) return 'user'
+  return path === '/' ? 'home' : null
+}
 
 const NAV: Array<{ href: string; label: string }> = [
-  { href: '/san-pham', label: 'Tất cả sản phẩm' },
   { href: '/danh-muc/trai-cay', label: 'Trái cây' },
   { href: '/danh-muc/rau-cu', label: 'Rau củ' },
   { href: '/danh-muc/gao-ngu-coc', label: 'Gạo & ngũ cốc' },
@@ -24,19 +36,20 @@ const NAV: Array<{ href: string; label: string }> = [
 export function SiteHeader({ user }: { user: SessionUser | null }) {
   const { count } = useCart()
   const pathname = usePathname()
-  const [open, setOpen] = useState(false)
-
-  async function logout() {
-    await fetch(`${API}/auth/logout`, { method: 'POST', credentials: 'include' }).catch(() => {})
-    window.location.href = '/'
-  }
+  const active = currentTab(pathname)
+  const badge = count > 0 && (
+    <span className="absolute -top-1.5 -right-2 grid h-[17px] min-w-[17px] place-items-center rounded-full bg-brand-500 px-1 text-[10px] font-bold text-white">
+      {count > 9 ? '9+' : count}
+    </span>
+  )
 
   return (
+    <>
     <header className="sticky top-0 z-40 border-b border-ink-200 bg-white">
-      <div className="mx-auto flex max-w-[1440px] items-center gap-2 px-3 py-2.5 sm:gap-4 sm:px-5">
+      <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-2 px-3 py-2 sm:flex-nowrap sm:gap-4 sm:px-5 sm:py-2.5">
         <Link href="/" className="flex shrink-0 items-center gap-2 py-1" aria-label="AgriMarket — trang chủ">
           <BrandLogo size="md" />
-          <span className="hidden text-[19px] leading-none font-bold tracking-tight text-brand-700 lg:block">
+          <span className="text-[17px] leading-none font-bold tracking-tight sm:hidden lg:block lg:text-[19px] lg:text-brand-700">
             AgriMarket
           </span>
         </Link>
@@ -45,7 +58,10 @@ export function SiteHeader({ user }: { user: SessionUser | null }) {
 
         <SearchBox />
 
-        <nav className="flex shrink-0 items-center gap-0.5" aria-label="Tài khoản và giỏ hàng">
+        <nav className="ml-auto flex shrink-0 items-center gap-0.5" aria-label="Tài khoản và giỏ hàng">
+          <Link href="/tim-kiem" className="grid size-11 place-items-center lg:hidden" aria-label="Quét mã QR truy xuất">
+            <Icon name="qr" className="size-5" />
+          </Link>
           <Link href={user ? '/tai-khoan' : '/dang-nhap'} className="hidden items-start rounded-lg px-2 py-1.5 leading-tight hover:bg-ink-100 sm:flex sm:flex-col">
             <span className="text-[11px] text-ink-500">Xin chào, {user?.name?.split(' ').at(-1) ?? 'khách'}</span>
             <span className="text-[13px] font-semibold text-ink-900">Tài khoản</span>
@@ -61,26 +77,14 @@ export function SiteHeader({ user }: { user: SessionUser | null }) {
           >
             <span className="relative">
               <Icon name="cart" className="h-6 w-6 text-ink-900" />
-              <span className="absolute -top-1.5 -right-2 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-brand-500 px-1 text-[11px] font-bold text-white">
-                {count}
-              </span>
+              {badge}
             </span>
             <span className="hidden text-[13px] font-semibold text-ink-900 sm:block">Giỏ</span>
           </Link>
-          <button
-            type="button"
-            className="grid h-10 w-10 place-items-center rounded-lg text-ink-800 hover:bg-ink-100 md:hidden"
-            aria-label="Mở menu"
-            aria-expanded={open}
-            onClick={() => setOpen((v) => !v)}
-          >
-            <Icon name={open ? 'close' : 'menu'} className="h-5 w-5" />
-          </button>
         </nav>
       </div>
 
-      {/* category rail: the aisle signs, one line, scrollable on narrow screens */}
-      <div className="border-t border-ink-200 bg-ink-100/70">
+      <div className="hidden border-t border-ink-200 bg-ink-100/70 sm:block">
         <div className="mx-auto flex max-w-[1440px] items-center gap-0.5 overflow-x-auto px-3 sm:px-5">
           <Link
             href="/san-pham"
@@ -88,7 +92,7 @@ export function SiteHeader({ user }: { user: SessionUser | null }) {
           >
             <Icon name="menu" className="h-4 w-4" /> Danh mục
           </Link>
-          {NAV.slice(1).map((n) => (
+          {NAV.map((n) => (
             <Link
               key={n.href}
               href={n.href}
@@ -115,32 +119,19 @@ export function SiteHeader({ user }: { user: SessionUser | null }) {
         </div>
       </div>
 
-      {open && (
-        <div className="border-t border-ink-200 bg-white px-3 py-3 shadow-[var(--shadow-card)] md:hidden">
-          <div className="grid gap-0.5 text-sm">
-            {NAV.map((n) => (
-              <Link key={n.href} href={n.href} className="rounded-lg px-2 py-2.5 hover:bg-ink-100" onClick={() => setOpen(false)}>
-                {n.label}
-              </Link>
-            ))}
-            <Link href="/tai-khoan/don-hang" className="rounded-lg px-2 py-2.5 hover:bg-ink-100" onClick={() => setOpen(false)}>
-              Đơn hàng của tôi
-            </Link>
-            <Link href="/tim-kiem" className="rounded-lg px-2 py-2.5 hover:bg-ink-100" onClick={() => setOpen(false)}>
-              Tra cứu nguồn gốc
-            </Link>
-            {user ? (
-              <button type="button" onClick={logout} className="rounded-lg px-2 py-2.5 text-left text-rose-700 hover:bg-rose-50">
-                Đăng xuất
-              </button>
-            ) : (
-              <Link href="/dang-nhap" className="rounded-lg px-2 py-2.5 font-semibold text-brand-700 hover:bg-ink-100" onClick={() => setOpen(false)}>
-                Đăng nhập
-              </Link>
-            )}
-          </div>
-        </div>
-      )}
     </header>
+    <nav aria-label="Điều hướng chính" className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-ink-200 bg-white pb-[env(safe-area-inset-bottom)] sm:hidden">
+      {TABS.map(({ href, label, icon }) => (
+        <Link key={href} href={href} aria-current={active === icon ? 'page' : undefined}
+          className={`flex h-[60px] flex-col items-center justify-center gap-1 text-[11px] ${active === icon ? 'font-bold text-brand-600' : 'text-ink-600'}`}>
+          <span className="relative">
+            <Icon name={icon} className="size-5" />
+            {icon === 'cart' && badge}
+          </span>
+          {label}
+        </Link>
+      ))}
+    </nav>
+    </>
   )
 }

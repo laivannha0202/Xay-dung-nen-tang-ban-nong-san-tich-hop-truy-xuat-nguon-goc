@@ -39,6 +39,59 @@ function order(h: Record<string, string>, idem: string, payload: Record<string, 
 }
 
 describe('checkout idempotency contract', () => {
+  it('replays trimmed notes under contention but refuses a different delivery instruction', async () => {
+    const h = await ctx.customer(1)
+    const items = [{ product_id: await productIdBySlug('gao-st25'), quantity: 1 }]
+    const body = { address_id: await addressId(), payment_method: 'COD', items,
+      quote_version: (await preview(h, items)).version, note: 'Gọi trước' }
+    const k = key('notes')
+    const responses = await Promise.all(Array.from({ length: 16 }, () => order(h, k, body)))
+    expect(responses.filter((r) => r.statusCode === 201)).toHaveLength(1)
+    expect(responses.filter((r) => r.statusCode === 200)).toHaveLength(15)
+    expect(new Set(responses.map((r) => r.json().order_id)).size).toBe(1)
+    expect((await order(h, k, { ...body, note: '  Gọi trước  ' })).statusCode).toBe(200)
+    for (const note of ['', 'Để ở cổng']) {
+      const changed = await order(h, k, { ...body, note })
+      expect(changed.statusCode).toBe(409)
+      expect(changed.json().error.code).toBe('IDEMPOTENCY_MISMATCH')
+    }
+  })
+
+  it('keeps the larger guest quantity, isolates accounts and consumes a cart only once across keys', async () => {
+    const h = await ctx.customer(2)
+    const product_id = await productIdBySlug('gao-st25')
+    const me = (await ctx.app.inject({ url: '/api/v1/me', headers: h })).json()
+    const put = (quantity: number, merge_customer_id?: string) => ctx.app.inject({
+      method: 'PUT', url: `/api/v1/me/cart/items/${product_id}`, headers: h, payload: { quantity, merge_customer_id },
+    })
+    await ctx.app.inject({ method: 'DELETE', url: '/api/v1/me/cart', headers: h })
+    await put(2)
+    expect((await put(5, product_id)).statusCode).toBe(403)
+    expect((await put(1, me.id)).json().items[0].quantity).toBe(2)
+    expect((await put(3, me.id)).json().items[0].quantity).toBe(3)
+    expect((await put(0.0001)).statusCode).toBe(422)
+    const items = [{ product_id, quantity: 1 }]
+    const address_id = await addressId(2)
+    const direct = await order(h, key('direct'), { address_id, payment_method: 'COD', items,
+      quote_version: (await preview(h, items)).version })
+    expect(direct.statusCode).toBe(201)
+    const cart = (await ctx.app.inject({ method: 'POST', url: '/api/v1/checkout/preview', headers: h, payload: {} })).json()
+    expect(cart.lines[0].quantity).toBe(3)
+    const body = { address_id, payment_method: 'COD', quote_version: cart.version }
+    const results = await Promise.all([order(h, key('cart-a'), body), order(h, key('cart-b'), body)])
+    expect(results.map((r) => r.statusCode).sort()).toEqual([201, 422])
+    expect(results.find((r) => r.statusCode === 422)!.json().error.message).toContain('Giỏ hàng trống')
+  })
+
+  it('refuses duplicate lines and quantities that round to zero before quoting', async () => {
+    const h = await ctx.customer(1)
+    const line = { product_id: await productIdBySlug('gao-st25'), quantity: 1 }
+    for (const items of [[line, line], [{ ...line, quantity: 0.0001 }]]) {
+      const res = await ctx.app.inject({ method: 'POST', url: '/api/v1/checkout/preview', headers: h, payload: { items } })
+      expect(res.statusCode).toBe(422)
+    }
+  })
+
   it('returns the same order_id and code on a replay, and flags the replay', async () => {
     const h = await ctx.customer(1)
     const product = await productIdBySlug('gao-st25')
@@ -105,6 +158,7 @@ describe('checkout idempotency contract', () => {
     expect(first.statusCode).toBe(201)
     const emptyCart = await ctx.app.inject({ method: 'GET', url: '/api/v1/me/cart', headers: h })
     expect(emptyCart.json().items).toHaveLength(0)
+    expect(emptyCart.json().total_estimate_vnd).toBe(0)
 
     const again = await order(h, k, payload)
     expect(again.statusCode).toBe(200)

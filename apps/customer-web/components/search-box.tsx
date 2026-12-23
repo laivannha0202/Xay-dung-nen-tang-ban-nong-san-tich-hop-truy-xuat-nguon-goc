@@ -51,7 +51,11 @@ export function SearchBox() {
 
   function go(term: string) {
     const t = term.trim()
-    if (!t) return
+    if (!t) {
+      setOpen(false)
+      router.push('/san-pham')
+      return
+    }
     searchHistory.add(t)
     setHistory(searchHistory.read())
     setOpen(false)
@@ -62,13 +66,13 @@ export function SearchBox() {
   const showResults = q.trim().length >= 2 && (data.products.length > 0 || data.categories.length > 0)
 
   return (
-    <div ref={box} className="relative flex min-w-0 flex-1 items-center">
+    <div ref={box} className="relative order-last flex min-w-0 basis-full items-center sm:order-none sm:flex-1">
       <form
         onSubmit={(e) => {
           e.preventDefault()
           go(q)
         }}
-        className="flex min-w-0 flex-1 items-center"
+        className="flex min-w-0 flex-1 items-center gap-2 sm:gap-0"
         role="search"
       >
         <div className="relative flex min-w-0 flex-1 items-center">
@@ -81,8 +85,8 @@ export function SearchBox() {
             }}
             onFocus={() => setOpen(true)}
             onKeyDown={(e) => e.key === 'Escape' && setOpen(false)}
-            className="h-10 w-full rounded-l-lg border border-r-0 border-ink-300 bg-white pr-3 pl-9 text-[14px] text-ink-900 outline-none placeholder:text-ink-500 focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20"
-            placeholder="Tìm cam sành, nhãn lồng, gạo ST25…"
+            className="h-10 w-full rounded-lg border border-ink-300 bg-white pr-3 pl-9 text-[14px] text-ink-900 outline-none placeholder:text-ink-500 focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 sm:rounded-r-none sm:border-r-0"
+            placeholder="Tìm nông sản…"
             aria-label="Tìm kiếm sản phẩm"
             aria-expanded={open}
             aria-controls="search-suggestions"
@@ -92,7 +96,7 @@ export function SearchBox() {
         </div>
         <button
           type="submit"
-          className="grid h-10 w-11 shrink-0 place-items-center rounded-r-lg bg-buy-500 text-ink-900 transition-colors hover:bg-buy-600 sm:w-12"
+          className="grid h-10 w-11 shrink-0 place-items-center rounded-lg bg-buy-500 text-ink-900 transition-colors hover:bg-buy-600 sm:w-12 sm:rounded-l-none"
           aria-label="Tìm kiếm"
         >
           <Icon name="search" className="h-5 w-5" />

@@ -9,6 +9,18 @@ interface Revenue {
   range: { from: string; to: string }
 }
 
+interface Profit {
+  delivered_orders: number
+  sales_vnd: number
+  refunds_vnd: number
+  known_cogs_vnd: number
+  unknown_cost_lines: number
+  known_losses_vnd: number
+  unknown_losses: number
+  gross_profit_vnd: number | null
+  profit_after_losses_vnd: number | null
+}
+
 interface Ops {
   ordersByStatus: Array<{ status: string; count: number; total_vnd: number }>
   inventoryByBatch: Array<{ batch_code: string; product_name: string; expiry_date: string; quality_status: string; safety_status: string; on_hand: string; reserved: string; available: string }>
@@ -37,9 +49,10 @@ export default async function AdminReports({ searchParams }: { searchParams: Pro
   if (sp.to) qs.set('to', sp.to)
   if (sp.group_by) qs.set('group_by', sp.group_by)
   const cookie = await authCookie()
-  const [rev, ops] = await Promise.all([
+  const [rev, ops, profit] = await Promise.all([
     serverFetch<Revenue>(`/admin/reports/revenue?${qs.toString()}`, cookie),
-    serverFetch<Ops>('/admin/reports/operations', cookie),
+    serverFetch<Ops>(`/admin/reports/operations?${qs.toString()}`, cookie),
+    serverFetch<Profit>(`/admin/reports/profit?${qs.toString()}`, cookie),
   ])
   const maxNet = Math.max(1, ...(rev?.data ?? []).map((d) => d.net))
   const periods = rev?.data ?? []
@@ -87,8 +100,23 @@ export default async function AdminReports({ searchParams }: { searchParams: Pro
       <div className="grid gap-3 sm:grid-cols-3">
         <Kpi label="Đã thu" value={vnd(rev?.summary.gross ?? 0)} icon="payment" tone="success" hint="Tổng tiền khách đã trả trong kỳ" />
         <Kpi label="Đã hoàn" value={vnd(rev?.summary.refunded ?? 0)} icon="recall" tone="warning" hint="Tiền đã trả lại khách" />
-        <Kpi label="Doanh thu thuần" value={vnd(rev?.summary.net ?? 0)} icon="report" tone="info" hint="Đã thu trừ hoàn tiền" />
+        <Kpi label="Tiền thuần đã thu" value={vnd(rev?.summary.net ?? 0)} icon="report" tone="info" hint="Đã thu trừ hoàn tiền" />
       </div>
+
+      <section className="card-pad space-y-3">
+        <SectionHeader title="Lợi nhuận theo hàng đã giao" hint="Theo ngày giao thành công tại Việt Nam; tiền hoàn theo ngày hoàn thực tế. Giá vốn lấy từ lô đã xuất kho." />
+        {!profit ? <p className="hint">Không tải được báo cáo lợi nhuận.</p> : <>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Kpi label="Doanh số đã giao" value={vnd(profit.sales_vnd)} icon="report" tone="info" hint={`${profit.delivered_orders} đơn · gồm phí giao hàng`} />
+            <Kpi label="Hoàn tiền đơn đã giao" value={vnd(profit.refunds_vnd)} icon="recall" tone="warning" />
+            <Kpi label="Giá vốn đã biết" value={vnd(profit.known_cogs_vnd)} icon="warehouse" hint={`${profit.unknown_cost_lines} dòng hàng thiếu giá vốn hoặc phân bổ`} />
+            <Kpi label="Lợi nhuận gộp" value={profit.gross_profit_vnd === null ? 'Chưa đủ dữ liệu' : vnd(profit.gross_profit_vnd)} icon="report" />
+            <Kpi label="Hao hụt / tiêu hủy đã biết" value={vnd(profit.known_losses_vnd)} icon="warehouse" tone="warning" hint={`${profit.unknown_losses} khoản thiếu giá vốn`} />
+            <Kpi label="Lợi nhuận sau hao hụt" value={profit.profit_after_losses_vnd === null ? 'Chưa đủ dữ liệu' : vnd(profit.profit_after_losses_vnd)} icon="report" />
+          </div>
+          <p className="hint">Chưa trừ chi phí vận hành, vận chuyển thực tế và thuế. Hàng đã giao rồi trả về đã tính giá vốn khi giao, nên không ghi chi phí lần hai khi tiêu hủy.</p>
+        </>}
+      </section>
 
       <section className="card-pad">
         <SectionHeader title="Doanh thu theo kỳ" hint={`${periods.length} kỳ · tỉ lệ tính theo kỳ cao nhất`} />

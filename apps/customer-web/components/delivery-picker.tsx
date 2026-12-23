@@ -12,19 +12,20 @@ const KEY = 'agri.ward.v1'
  * checkout re-validates the ward, so this only personalises the storefront and is
  * stored locally — no account write.
  */
-export function DeliveryPicker() {
-  const { wards } = useWards()
+export function DeliveryPicker({ compact = false }: { compact?: boolean }) {
   const [ward, setWard] = useState<string | null>(null)
   const [open, setOpen] = useState(false)
+  const { wards, error, retry } = useWards(open)
   const [q, setQ] = useState('')
   const box = useRef<HTMLDivElement>(null)
 
   useEffect(() => setWard(localStorage.getItem(KEY)), [])
   useEffect(() => {
+    if (!open) return
     const close = (e: MouseEvent) => !box.current?.contains(e.target as Node) && setOpen(false)
     document.addEventListener('mousedown', close)
     return () => document.removeEventListener('mousedown', close)
-  }, [])
+  }, [open])
 
   const options = useMemo(() => (wards ? filterWards(wards, q) : []), [wards, q])
 
@@ -36,7 +37,7 @@ export function DeliveryPicker() {
   }
 
   return (
-    <div className="relative hidden md:block" ref={box}>
+    <div className={compact ? 'relative md:hidden' : 'relative hidden md:block'} ref={box}>
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -45,13 +46,13 @@ export function DeliveryPicker() {
         className="flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-left transition-colors hover:bg-brand-50"
       >
         <Icon name="pin" className="h-4 w-4 shrink-0 text-brand-600" />
-        <span className="leading-tight">
-          <span className="block text-[10.5px] tracking-wide text-ink-500 uppercase">Giao tới</span>
-          <span className="block max-w-32 truncate text-[13px] font-semibold text-ink-900">{ward ?? 'Hưng Yên'}</span>
+        <span className={compact ? 'max-w-[46vw] truncate text-xs font-semibold' : 'leading-tight'}>
+          <span className={compact ? '' : 'block text-[10.5px] tracking-wide text-ink-500 uppercase'}>Giao tới{compact && ': '}</span>
+          <span className={compact ? '' : 'block max-w-32 truncate text-[13px] font-semibold text-ink-900'}>{ward ?? 'Hưng Yên'}</span>
         </span>
       </button>
       {open && (
-        <div className="absolute top-full right-0 z-50 mt-2 w-72 rounded-xl border border-ink-200 bg-white p-3 shadow-[var(--shadow-pop)]">
+        <div className="absolute top-full left-0 z-30 mt-2 w-72 max-w-[90vw] rounded-xl border border-ink-200 bg-white p-3 shadow-[var(--shadow-pop)]">
           <p className="text-xs font-semibold text-ink-900">Chọn xã/phường nhận hàng</p>
           <input
             autoFocus
@@ -62,7 +63,8 @@ export function DeliveryPicker() {
             className="field mt-2"
           />
           <ul role="listbox" className="mt-2 max-h-72 overflow-auto">
-            {!wards && <li className="px-2 py-2 text-sm text-ink-500">Đang tải 104 xã/phường…</li>}
+            {error && <li>{error} <button type="button" onClick={retry}>Thử lại</button></li>}
+            {!wards && !error && <li className="px-2 py-2 text-sm text-ink-500">Đang tải xã/phường…</li>}
             {wards && (
               <li aria-hidden="true" className="sticky top-0 bg-white px-2 py-1 text-[11px] text-ink-500">
                 {options.length} xã/phường

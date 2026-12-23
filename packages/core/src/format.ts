@@ -1,3 +1,12 @@
+import type { ProductDetail } from './types'
+
+/** The cheapest published lot is a starting price, not a guarantee of FIFO allocation. */
+export function productPrice(product: ProductDetail) {
+  const discount = product.public_batches.reduce((max, batch) => Math.max(max, batch.discount_percent ?? 0), 0)
+  const listed = product.base_price_vnd
+  return { listed, discount, from: Math.round(listed * (100 - discount) / 100) }
+}
+
 /** Money and quantity are formatted identically on the website and the app. */
 export const vnd = (n: number | string | null | undefined): string =>
   `${Math.round(Number(n ?? 0)).toLocaleString('vi-VN')}₫`

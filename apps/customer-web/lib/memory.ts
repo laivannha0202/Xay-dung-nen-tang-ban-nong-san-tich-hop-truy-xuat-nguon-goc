@@ -1,68 +1,52 @@
 'use client'
 
-/**
- * Shopper memory: search history, recently viewed product ids and favourites.
- * All three are per-device (localStorage) because the API has no such tables and a
- * guest must get the same help as a signed-in shopper. Nothing here is PII.
- */
+import { useSyncExternalStore } from 'react'
+import { createProductMemory, type ProductMemory } from '@agrimarket/core'
+import { api } from './api'
+
+const memory = createProductMemory({
+  read: async (key) => localStorage.getItem(key),
+  write: async (key, value) => value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value),
+  request: (path, method, body, owner) => api<ProductMemory>(`${path}?owner=${encodeURIComponent(owner)}`, {
+    method, body: JSON.stringify(body), keepalive: method !== 'GET',
+  }),
+  watch(refresh) {
+    window.addEventListener('focus', refresh)
+    window.addEventListener('online', refresh)
+    return () => {
+      window.removeEventListener('focus', refresh)
+      window.removeEventListener('online', refresh)
+    }
+  },
+})
+
+export const { bindMemory, refreshMemory, favourites, recentlyViewed } = memory
+export function useMemory() {
+  return useSyncExternalStore(memory.subscribe, memory.snapshot, memory.serverSnapshot)
+}
+
+// Search terms are device-local and never included in product sync.
 const SEARCH_KEY = 'agri.search-history.v1'
-const VIEWED_KEY = 'agri.viewed.v1'
-const FAV_KEY = 'agri.favourites.v1'
-
-const MAX_SEARCHES = 8
-const MAX_VIEWED = 12
-
-function read<T>(key: string): T[] {
-  if (typeof window === 'undefined') return []
+function writeTerms(terms: string[]) {
   try {
-    const raw = window.localStorage.getItem(key)
-    const parsed: unknown = raw ? JSON.parse(raw) : []
-    return Array.isArray(parsed) ? (parsed as T[]) : []
-  } catch {
-    return []
-  }
+    if (terms.length) localStorage.setItem(SEARCH_KEY, JSON.stringify(terms))
+    else localStorage.removeItem(SEARCH_KEY)
+  } catch { /* Private browsing may disable storage. */ }
 }
-
-function write(key: string, value: unknown[]) {
-  try {
-    if (value.length === 0) window.localStorage.removeItem(key)
-    else window.localStorage.setItem(key, JSON.stringify(value))
-  } catch {
-    /* private mode / quota: shopping still works, only the memory is lost */
-  }
-}
-
-/** Newest first, de-duplicated, capped. */
-const pushFront = <T,>(list: T[], value: T, max: number, same = (a: T, b: T) => a === b) =>
-  [value, ...list.filter((v) => !same(v, value))].slice(0, max)
-
 export const searchHistory = {
-  read: () => read<string>(SEARCH_KEY),
+  read(): string[] {
+    try {
+      const terms: unknown = JSON.parse(localStorage.getItem(SEARCH_KEY) ?? '[]')
+      return Array.isArray(terms) ? terms.filter((term) => typeof term === 'string') : []
+    } catch { return [] }
+  },
   add(term: string) {
     const t = term.trim()
     if (t.length < 2) return
-    write(SEARCH_KEY, pushFront(read<string>(SEARCH_KEY), t, MAX_SEARCHES, (a, b) => a.toLowerCase() === b.toLowerCase()))
+    writeTerms([t, ...this.read().filter((s) => s.toLowerCase() !== t.toLowerCase())].slice(0, 8))
   },
   remove(term: string) {
-    write(SEARCH_KEY, read<string>(SEARCH_KEY).filter((t) => t !== term))
+    writeTerms(this.read().filter((s) => s !== term))
   },
-  clear: () => write(SEARCH_KEY, []),
-}
-
-export const recentlyViewed = {
-  read: () => read<string>(VIEWED_KEY),
-  add(productId: string) {
-    write(VIEWED_KEY, pushFront(read<string>(VIEWED_KEY), productId, MAX_VIEWED))
-  },
-}
-
-export const favourites = {
-  read: () => read<string>(FAV_KEY),
-  has: (id: string) => read<string>(FAV_KEY).includes(id),
-  toggle(id: string): boolean {
-    const list = read<string>(FAV_KEY)
-    const next = list.includes(id)
-    write(FAV_KEY, next ? list.filter((x) => x !== id) : pushFront(list, id, 100))
-    return !next
-  },
+  clear() { writeTerms([]) },
 }

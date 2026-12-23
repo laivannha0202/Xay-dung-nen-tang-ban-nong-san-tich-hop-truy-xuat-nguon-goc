@@ -4,27 +4,29 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { filterWards, type Ward } from '@agrimarket/core'
 import { api } from '@/lib/api'
 
-/** Matches the server's diacritic-insensitive form (packages are tiny; no library). */
-let cache: Ward[] | null = null
+let request: Promise<Ward[]> | undefined
+function loadWards() {
+  return request ??= api<{ data: Ward[] }>('/locations/wards').then((r) => r.data, (error) => {
+    request = undefined
+    throw error
+  })
+}
 
-/** All 104 wards ship once per session; filtering is local so typing never waits on the network. */
-export function useWards() {
-  const [wards, setWards] = useState<Ward[] | null>(cache)
+export function useWards(enabled = true) {
+  const [wards, setWards] = useState<Ward[] | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
   useEffect(() => {
-    if (cache) return
-    let alive = true
-    api<{ data: Ward[] }>('/locations/wards')
-      .then((r) => {
-        cache = r.data
-        if (alive) setWards(r.data)
-      })
-      .catch(() => alive && setError('Không tải được danh sách xã/phường.'))
-    return () => {
-      alive = false
-    }
-  }, [])
-  return { wards, error, reload: () => { cache = null; setWards(null) } }
+    if (!enabled || wards) return
+    let active = true
+    setError(null)
+    void loadWards().then(
+      (items) => { if (active) setWards(items) },
+      () => { if (active) setError('Không tải được danh sách xã/phường.') },
+    )
+    return () => { active = false }
+  }, [enabled, wards, attempt])
+  return { wards, error, retry: () => setAttempt((n) => n + 1) }
 }
 
 /**
@@ -42,7 +44,7 @@ export function WardPicker({
   id?: string
   invalid?: boolean
 }) {
-  const { wards, error } = useWards()
+  const { wards, error, retry } = useWards()
   const [query, setQuery] = useState('')
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(0)
@@ -109,7 +111,7 @@ export function WardPicker({
           className="absolute z-20 mt-1 max-h-64 w-full overflow-auto rounded-lg border border-ink-200 bg-white py-1 shadow-lg"
         >
           {error ? (
-            <li className="px-3 py-2 text-sm error-text">{error}</li>
+            <li className="px-3 py-2 text-sm error-text">{error} <button type="button" onClick={retry}>Thử lại</button></li>
           ) : (
             <li aria-hidden="true" className="sticky top-0 border-b border-ink-100 bg-white px-3 py-1.5 text-[11px] text-ink-500">
               {wards ? `${options.length} xã/phường` : 'Đang tải danh sách…'}

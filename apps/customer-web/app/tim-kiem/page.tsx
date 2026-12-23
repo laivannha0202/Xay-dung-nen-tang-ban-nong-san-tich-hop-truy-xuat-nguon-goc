@@ -1,5 +1,6 @@
 import Link from 'next/link'
 import { Icon } from '@agrimarket/ui'
+import { TraceCamera } from '@/components/trace-camera'
 
 export const metadata = { title: 'Tra cứu tem QR' }
 
@@ -18,6 +19,7 @@ export default function TraceSearchPage() {
         </p>
       </header>
 
+      <TraceCamera />
       <form action="/t" className="card-pad space-y-3">
         <label className="label" htmlFor="q">Mã tem hoặc đường dẫn QR</label>
         <input
@@ -27,7 +29,6 @@ export default function TraceSearchPage() {
           required
           placeholder="demo-ca-chua-lo-0001"
           autoComplete="off"
-          autoFocus
         />
         <button type="submit" className="btn-primary w-full">
           <Icon name="search" className="h-4 w-4" /> Tra cứu

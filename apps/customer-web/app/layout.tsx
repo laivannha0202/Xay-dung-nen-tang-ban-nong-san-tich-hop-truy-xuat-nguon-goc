@@ -24,7 +24,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   return (
     <html lang="vi" data-scroll-behavior="smooth">
       <body className="flex min-h-dvh flex-col bg-white text-ink-900 antialiased">
-        <CartProvider authed={Boolean(user)}>
+        <CartProvider key={user?.id ?? 'guest'} customerId={user?.id ?? null}>
           <SiteHeader user={user} />
           <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 py-4 sm:px-5 sm:py-5">{children}</main>
           <SiteFooter />

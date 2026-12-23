@@ -15,7 +15,7 @@ export default async function CheckoutPage() {
           Chỉ giao trong tỉnh Hưng Yên. Phí giao được chốt theo xã/phường bạn chọn.
         </p>
       </header>
-      <CheckoutFlow />
+      <CheckoutFlow customerId={user.id} />
     </div>
   )
 }

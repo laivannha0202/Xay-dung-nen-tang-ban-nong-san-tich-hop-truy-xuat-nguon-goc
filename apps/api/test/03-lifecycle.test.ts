@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest'
+import { randomUUID } from 'node:crypto'
 import { batchIdByCode, bootstrap, json, productIdBySlug, setStock, type Ctx } from './helpers.js'
 import { q } from '../src/db.js'
 import { seedDatabase } from '../src/scripts/seed.js'
@@ -105,6 +106,32 @@ describe('recall (§9 #13–#15)', () => {
     expect(stock[0]).toEqual({ on_hand_qty: 8, reserved_qty: 0 })
     const detail = await json(await ctx.app.inject({ url: `/api/v1/admin/orders/${orderId}`, headers: admin }))
     expect(detail.status).toBe('DELIVERY_FAILED')
+    const retry = await ctx.app.inject({ method: 'POST', url: `/api/v1/admin/orders/${orderId}/retry_delivery`, headers: admin, payload: { note: 'Khách hẹn giao lại' } })
+    expect(retry.statusCode).toBe(200)
+    expect(retry.json().status).toBe('SHIPPING')
+    const afterRetry = await q<{ on_hand_qty: number; reserved_qty: number }>(`SELECT on_hand_qty, reserved_qty FROM inventory WHERE batch_id=$1`, [batch])
+    expect(afterRetry).toEqual(stock)
+    const duplicate = await ctx.app.inject({ method: 'POST', url: `/api/v1/admin/orders/${orderId}/retry_delivery`, headers: admin, payload: {} })
+    expect(duplicate.statusCode).toBe(409)
+    const failedAgain = await ctx.app.inject({ method: 'POST', url: `/api/v1/admin/orders/${orderId}/delivery_failed`, headers: admin, payload: { note: 'Giao lại thất bại' } })
+    expect(failedAgain.statusCode).toBe(200)
+    const [allocation] = await q<{ id: string; warehouse_id: string }>(`SELECT a.id, a.warehouse_id FROM order_line_allocations a JOIN order_lines l ON l.id=a.order_line_id WHERE l.order_id=$1`, [orderId])
+    const returnUrl = `/api/v1/admin/orders/${orderId}/returns`
+    const payload = { allocation_id: allocation!.id, warehouse_id: allocation!.warehouse_id, quantity: 2, reason: 'Nhận hàng trả thực tế', request_key: randomUUID() }
+    const received = await ctx.app.inject({ method: 'POST', url: returnUrl, headers: admin, payload })
+    expect(received.statusCode).toBe(201)
+    const replay = await ctx.app.inject({ method: 'POST', url: returnUrl, headers: admin, payload })
+    expect(replay.statusCode).toBe(200)
+    expect(replay.json().id).toBe(received.json().id)
+    const excess = await ctx.app.inject({ method: 'POST', url: returnUrl, headers: admin, payload: { ...payload, request_key: randomUUID() } })
+    expect(excess.statusCode).toBe(409)
+    const blocked = await ctx.app.inject({ method: 'POST', url: `/api/v1/admin/orders/${orderId}/retry_delivery`, headers: admin, payload: {} })
+    expect(blocked.statusCode).toBe(409)
+    const disposal = await ctx.app.inject({ method: 'POST', url: `${returnUrl}/${received.json().id}/dispose`, headers: admin, payload: { reason: 'Hàng không bảo đảm chất lượng' } })
+    expect(disposal.statusCode).toBe(200)
+    const afterReturn = await json(await ctx.app.inject({ url: `/api/v1/admin/orders/${orderId}`, headers: admin }))
+    expect(afterReturn.returns[0].status).toBe('DISPOSED')
+    expect(await q(`SELECT on_hand_qty, reserved_qty FROM inventory WHERE batch_id=$1`, [batch])).toEqual(stock)
   })
 })
 

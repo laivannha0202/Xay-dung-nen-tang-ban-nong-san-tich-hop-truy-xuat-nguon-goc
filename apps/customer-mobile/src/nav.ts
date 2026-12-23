@@ -6,10 +6,9 @@ import { API_BASE } from './api'
 export type { Route, Tab } from '@agrimarket/core'
 export { extractToken } from '@agrimarket/core'
 
-/** Tem mẫu printed on the demo packaging / QR card. */
-export const DEMO_TRACE_TOKEN = 'demo-ca-chua-lo-0001'
-
 export interface Nav {
+  openAccount: () => void
+  openCart: () => void
   push: (r: Route) => void
   /** Swaps the current screen — used when going back would re-run a one-shot form. */
   replace: (r: Route) => void
@@ -33,5 +32,10 @@ export const WEB_BASE =
  * Seed images live in customer-web's public dir; uploaded files are served — and
  * authorized — by the API, so they must not be requested from the storefront host.
  */
-export const imgUrl = (p: string | null | undefined) =>
-  !p ? null : p.startsWith('http') ? p : p.startsWith('/uploads/') ? `${API_BASE}${p}` : `${WEB_BASE}${p}`
+export function imgUrl(p: string | null | undefined, width: 128 | 384 | 750 = 750) {
+  if (!p) return null
+  if (p.startsWith('http')) return p
+  if (p.startsWith('/uploads/')) return `${API_BASE}${p}`
+  if (p.startsWith('/images/')) return `${WEB_BASE}/_next/image?url=${encodeURIComponent(p)}&w=${width}&q=75`
+  return `${WEB_BASE}${p}`
+}

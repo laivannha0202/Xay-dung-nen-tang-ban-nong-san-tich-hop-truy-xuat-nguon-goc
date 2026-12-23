@@ -1,3 +1,5 @@
+import { statementRoutes } from './routes/statements.js'
+import { procurementRoutes } from './routes/procurement.js'
 import Fastify, { type FastifyError } from 'fastify'
 import cookie from '@fastify/cookie'
 import cors from '@fastify/cors'
@@ -93,6 +95,8 @@ export async function buildApp() {
       await scope.register(customerRoutes)
       await scope.register(adminRoutes)
       await scope.register(adminOpsRoutes)
+      await scope.register(procurementRoutes)
+      await scope.register(statementRoutes)
       await scope.register(warehouseRoutes)
       await scope.register(uploadRoutes)
     },

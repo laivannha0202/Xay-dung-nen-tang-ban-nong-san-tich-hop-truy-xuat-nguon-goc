@@ -102,8 +102,8 @@ export function ScanScreen({ nav }: { nav: Nav }) {
 const MENU: { label: string; hint: string; route: Route; icon: keyof typeof Ionicons.glyphMap }[] = [
   { label: 'Quét mã QR truy xuất', icon: 'qr-code-outline', hint: 'Quét tem trên bao bì để xem nguồn gốc', route: { name: 'scan' } },
   { label: 'Đơn hàng của tôi', icon: 'receipt-outline', hint: 'Theo dõi đơn và trạng thái giao', route: { name: 'orders' } },
-  { label: 'Sản phẩm yêu thích', icon: 'heart-outline', hint: 'Lưu trên thiết bị này — xem giá và tồn kho mới nhất', route: { name: 'saved', kind: 'favourites' } },
-  { label: 'Đã xem gần đây', icon: 'time-outline', hint: 'Thiết bị này · mới nhất trước', route: { name: 'saved', kind: 'viewed' } },
+  { label: 'Sản phẩm yêu thích', icon: 'heart-outline', hint: 'Lưu theo tài khoản — xem giá và tồn kho mới nhất', route: { name: 'saved', kind: 'favourites' } },
+  { label: 'Đã xem gần đây', icon: 'time-outline', hint: 'Theo tài khoản · mới nhất trước', route: { name: 'saved', kind: 'viewed' } },
   { label: 'Địa chỉ giao hàng', icon: 'location-outline', hint: 'Thêm, sửa, xóa và chọn địa chỉ mặc định', route: { name: 'addresses' } },
   { label: 'Hồ sơ cá nhân', icon: 'person-outline', hint: 'Cập nhật họ tên và số điện thoại', route: { name: 'profile' } },
   { label: 'Đăng nhập & bảo mật', icon: 'shield-checkmark-outline', hint: 'Đổi mật khẩu, đăng xuất thiết bị', route: { name: 'security' } },
@@ -161,18 +161,13 @@ export function AccountScreen({ nav }: { nav: Nav }) {
 
   if (user) {
     const name = user.name ?? user.email
+    const words = name.trim().split(/\s+/).filter(Boolean)
+    const initials = ((words[0]?.[0] ?? '') + (words.length > 1 ? words.at(-1)![0] : '')).toUpperCase()
     return (
       <ScrollView style={s.scroll} contentContainerStyle={s.root}>
         <View style={s.profile}>
           <View style={s.avatar}>
-            <Text style={s.avatarText}>
-              {name
-                .split(/\s+/)
-                .filter(Boolean)
-                .slice(0, 2)
-                .map((w) => w[0]!.toUpperCase())
-                .join('')}
-            </Text>
+            <Text style={s.avatarText}>{initials}</Text>
           </View>
           <View style={s.profileText}>
             <Text style={s.h1}>{name}</Text>

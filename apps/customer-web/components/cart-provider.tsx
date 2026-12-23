@@ -1,113 +1,113 @@
 'use client'
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api } from '@/lib/api'
-import type { ServiceArea } from '@agrimarket/core'
-
-export interface CartItem {
-  product_id: string
-  quantity: number
-  sku: string
-  name: string
-  slug: string
-  unit: string
-  base_price_vnd: number
-  status: string
-  image: string | null
-  available: number
-  is_available: boolean
-  line_total_vnd: number
-}
-
-export interface Cart {
-  items: CartItem[]
-  subtotal_vnd: number
-  ship_fee_estimate_vnd: number
-  total_estimate_vnd: number
-  free_ship_threshold_vnd?: number
-  service_area?: ServiceArea
-  item_count: number
-}
-
-/** What the browser needs to remember while the shopper is not logged in. */
-export interface GuestLine {
-  product_id: string
-  quantity: number
-  sku: string
-  name: string
-  slug: string
-  unit: string
-  base_price_vnd: number
-  image: string | null
-  available: number
-}
+import { bindMemory } from '@/lib/memory'
+import {
+  ApiFailure,
+  EMPTY_MERGE,
+  guestCart,
+  isPermanentCartRejection,
+  mergeGuestLines,
+  parseGuestLines,
+  parseMergeRecord,
+  unsentLines,
+  type Cart,
+  type GuestLine,
+  type GuestMergeRecord,
+} from '@agrimarket/core'
 
 interface CartState {
   cart: Cart | null
   count: number
   loading: boolean
   authed: boolean
+  customerId: string | null
+  /** Device lines still waiting for this account, and lines the server refused for good. */
+  merge: GuestMergeRecord
+  /** Message of the last failed sync; waiting lines stay saved and resume on reconnect. */
+  syncError: string | null
   refresh: () => Promise<void>
   setQuantity: (productId: string, quantity: number) => Promise<void>
   addGuest: (line: GuestLine, quantity: number) => Promise<void>
   clear: () => Promise<void>
+  retrySync: () => void
+  dismissRejected: () => void
 }
 
-const STORAGE_KEY = 'agri.guest-cart.v1'
-const FREE_SHIP_THRESHOLD = 500_000
-const BASE_SHIP_FEE = 20_000
+const GUEST_KEY = 'agri.guest-cart.v1'
+const mergeKey = (customerId: string) => `agri.cart-merge.v1.${customerId}`
+const RETRY_MIN_MS = 15_000
+const RETRY_MAX_MS = 300_000
 
 const CartCtx = createContext<CartState | null>(null)
 
-function readGuest(): GuestLine[] {
+function readKey(key: string): string | null {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY)
-    const parsed: unknown = raw ? JSON.parse(raw) : []
-    return Array.isArray(parsed) ? (parsed as GuestLine[]) : []
+    return window.localStorage.getItem(key)
   } catch {
-    return []
+    return null
   }
+}
+
+function writeKey(key: string, value: string | null) {
+  if (value === null) window.localStorage.removeItem(key)
+  else window.localStorage.setItem(key, value)
+}
+
+function readGuest(): GuestLine[] {
+  return parseGuestLines(readKey(GUEST_KEY))
 }
 
 function writeGuest(lines: GuestLine[]) {
-  if (lines.length === 0) window.localStorage.removeItem(STORAGE_KEY)
-  else window.localStorage.setItem(STORAGE_KEY, JSON.stringify(lines))
+  writeKey(GUEST_KEY, lines.length ? JSON.stringify(lines) : null)
 }
 
-/** A guest cart is only an estimate: prices and stock are re-checked at checkout. */
-function toCart(lines: GuestLine[]): Cart {
-  const items: CartItem[] = lines.map((l) => ({
-    product_id: l.product_id,
-    quantity: l.quantity,
-    sku: l.sku,
-    name: l.name,
-    slug: l.slug,
-    unit: l.unit,
-    base_price_vnd: l.base_price_vnd,
-    status: 'ACTIVE',
-    image: l.image,
-    available: l.available,
-    is_available: l.available >= l.quantity,
-    line_total_vnd: Math.round(l.quantity * l.base_price_vnd),
-  }))
-  const subtotal = items.reduce((s, i) => s + i.line_total_vnd, 0)
-  const ship = subtotal >= FREE_SHIP_THRESHOLD ? 0 : BASE_SHIP_FEE
-  return {
-    items,
-    subtotal_vnd: subtotal,
-    ship_fee_estimate_vnd: ship,
-    total_estimate_vnd: subtotal + ship,
-    item_count: items.length,
-  }
+function readMerge(customerId: string): GuestMergeRecord {
+  return parseMergeRecord(readKey(mergeKey(customerId)))
 }
 
-export function CartProvider({ authed, children }: { authed: boolean; children: React.ReactNode }) {
+function writeMerge(customerId: string, record: GuestMergeRecord) {
+  writeKey(mergeKey(customerId), record.lines.length || record.rejected.length ? JSON.stringify(record) : null)
+}
+
+/** One synchronous read-modify-write, so concurrent edits from this tab never interleave. */
+function editMerge(customerId: string, edit: (record: GuestMergeRecord) => GuestMergeRecord): GuestMergeRecord {
+  const next = edit(readMerge(customerId))
+  writeMerge(customerId, next)
+  return next
+}
+
+/**
+ * Moves the device basket into this account's record. The record is written first and the guest
+ * key dropped after, so a crash between the two can only duplicate lines, which merge by product.
+ */
+function adoptGuestBasket(customerId: string) {
+  const raw = readKey(GUEST_KEY)
+  if (raw === null) return
+  const record = readMerge(customerId)
+  writeMerge(customerId, { ...record, lines: mergeGuestLines([record.lines, parseGuestLines(raw)]) })
+  writeKey(GUEST_KEY, null)
+}
+
+export function CartProvider({ customerId, children }: { customerId: string | null; children: React.ReactNode }) {
+  const authed = Boolean(customerId)
   const [server, setServer] = useState<Cart | null>(null)
   const [guest, setGuest] = useState<GuestLine[]>([])
   const [loading, setLoading] = useState(false)
+  const [merge, setMerge] = useState<GuestMergeRecord>(EMPTY_MERGE)
+  const [syncError, setSyncError] = useState<string | null>(null)
+  // Account whose record this provider may touch; work started for another account stops.
+  const owner = useRef<string | null>(null)
+  // Moves on every user write and account change, so an in-flight sync stops before touching the record again.
+  const epoch = useRef(0)
+  const running = useRef(false)
+  const rerun = useRef(false)
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const backoff = useRef(RETRY_MIN_MS)
 
   const refresh = useCallback(async () => {
-    if (!authed) {
+    if (!customerId) {
       setServer(null)
       return
     }
@@ -119,37 +119,112 @@ export function CartProvider({ authed, children }: { authed: boolean; children: 
     } finally {
       setLoading(false)
     }
-  }, [authed])
+  }, [customerId])
+
+  /**
+   * Pushes this account's pending device lines to the server as absolute quantities. A line is sent
+   * only when the server holds less; it leaves the record once the server has it or refused it for
+   * good. Network and server-side failures keep every unsent line and retry with backoff.
+   */
+  const sync = useCallback(async (id: string) => {
+    if (owner.current !== id) return
+    if (running.current) {
+      rerun.current = true
+      return
+    }
+    running.current = true
+    const started = epoch.current
+    const current = () => started === epoch.current && owner.current === id
+    clearTimeout(timer.current)
+    setLoading(true)
+    let retry = false
+    try {
+      adoptGuestBasket(id)
+      // Pending lines show before the server answers, so a failed fetch still displays them.
+      setMerge(readMerge(id))
+      const latest = await api<Cart>('/me/cart')
+      if (!current()) return
+      setServer(latest)
+      const pending = readMerge(id)
+      const todo = unsentLines(pending.lines, latest)
+      const todoIds = new Set(todo.map((line) => line.product_id))
+      editMerge(id, (r) => ({ ...r, lines: r.lines.filter((l) => todoIds.has(l.product_id)) }))
+      for (const line of todo) {
+        if (!current()) return
+        let next: Cart
+        try {
+          next = await api<Cart>(`/me/cart/items/${line.product_id}`, {
+            method: 'PUT',
+            body: JSON.stringify({ quantity: line.quantity, merge_customer_id: id }),
+          })
+        } catch (error) {
+          if (!current()) return
+          if (!(error instanceof ApiFailure) || !isPermanentCartRejection(error.status, error.payload.code)) throw error
+          const reason = error.message
+          editMerge(id, (r) => ({
+            lines: r.lines.filter((l) => l.product_id !== line.product_id),
+            rejected: [...r.rejected, `${line.name}: ${reason}`],
+          }))
+          continue
+        }
+        // A user write landed while this PUT was in flight; it already settled this product.
+        if (!current()) return
+        editMerge(id, (r) => ({ ...r, lines: r.lines.filter((l) => l.product_id !== line.product_id) }))
+        // Every accepted line updates the shown cart, so partial progress survives a later failure.
+        setServer(next)
+      }
+      if (current()) {
+        setSyncError(null)
+        backoff.current = RETRY_MIN_MS
+      }
+    } catch (error) {
+      if (!current()) return
+      setSyncError(error instanceof Error ? error.message : 'Không đồng bộ được giỏ hàng.')
+      retry = true
+    } finally {
+      running.current = false
+      if (owner.current === id) {
+        setMerge(readMerge(id))
+        setLoading(false)
+      }
+      if (rerun.current) {
+        rerun.current = false
+        // Runs against the owner current now, not the one this sync started with.
+        if (owner.current) void sync(owner.current)
+      } else if (retry && owner.current === id) {
+        timer.current = setTimeout(() => void sync(id), backoff.current)
+        backoff.current = Math.min(backoff.current * 2, RETRY_MAX_MS)
+      }
+    }
+  }, [])
 
   // CUS-05-04: a guest cart lives in the browser until the shopper logs in.
   useEffect(() => {
-    if (!authed) {
+    if (!customerId) {
+      owner.current = null
       setGuest(readGuest())
+      setServer(null)
+      setMerge(EMPTY_MERGE)
       return
     }
-    // On login the local cart is pushed to the server, then dropped. The server is
-    // authoritative for both quantity and availability after the merge.
-    const pending = readGuest()
-    void (async () => {
-      for (const line of pending) {
-        try {
-          await api(`/me/cart/items/${line.product_id}`, {
-            method: 'PUT',
-            body: JSON.stringify({ quantity: line.quantity }),
-          })
-        } catch {
-          // A product that went away must not block the rest of the merge.
-        }
-      }
-      if (pending.length > 0) writeGuest([])
-      setGuest([])
-      await refresh()
-    })()
-  }, [authed, refresh])
+    owner.current = customerId
+    void sync(customerId)
+    const resume = () => void sync(customerId)
+    window.addEventListener('online', resume)
+    return () => {
+      window.removeEventListener('online', resume)
+      owner.current = null
+      epoch.current++
+      clearTimeout(timer.current)
+      backoff.current = RETRY_MIN_MS
+    }
+  }, [customerId, sync])
 
-  useEffect(() => {
-    void refresh()
-  }, [refresh])
+  // Favourites and recently viewed follow the same account as the cart: the layout remounts
+  // this provider on login/logout, and the memory store merges the device's guest lists on login.
+  useLayoutEffect(() => {
+    void bindMemory(customerId)
+  }, [customerId])
 
   const persist = useCallback((next: GuestLine[]) => {
     setGuest(next)
@@ -158,13 +233,22 @@ export function CartProvider({ authed, children }: { authed: boolean; children: 
 
   const setQuantity = useCallback(
     async (productId: string, quantity: number) => {
-      if (!authed) {
+      if (!customerId) {
         persist(guest.map((l) => (l.product_id === productId ? { ...l, quantity } : l)).filter((l) => l.quantity > 0))
         return
       }
-      setServer(await api<Cart>(`/me/cart/items/${productId}`, { method: 'PUT', body: JSON.stringify({ quantity }) }))
+      epoch.current++
+      try {
+        const updated = await api<Cart>(`/me/cart/items/${productId}`, { method: 'PUT', body: JSON.stringify({ quantity }) })
+        setServer(updated)
+        // The shopper's own quantity wins over any device line for the same product.
+        setMerge(editMerge(customerId, (r) => ({ ...r, lines: r.lines.filter((l) => l.product_id !== productId) })))
+      } finally {
+        // The write above stopped any running sync; resume it for the lines still waiting.
+        if (readMerge(customerId).lines.length) void sync(customerId)
+      }
     },
-    [authed, guest, persist],
+    [customerId, guest, persist, sync],
   )
 
   const addGuest = useCallback(
@@ -179,18 +263,54 @@ export function CartProvider({ authed, children }: { authed: boolean; children: 
   )
 
   const clear = useCallback(async () => {
-    if (!authed) {
+    if (!customerId) {
       persist([])
       return
     }
-    setServer(await api<Cart>('/me/cart', { method: 'DELETE' }))
-  }, [authed, persist])
+    epoch.current++
+    try {
+      const updated = await api<Cart>('/me/cart', { method: 'DELETE' })
+      setServer(updated)
+      setMerge(editMerge(customerId, () => EMPTY_MERGE))
+    } finally {
+      if (readMerge(customerId).lines.length) void sync(customerId)
+    }
+  }, [customerId, persist, sync])
 
-  const cart = authed ? server : toCart(guest)
+  const retrySync = useCallback(() => {
+    if (customerId) void sync(customerId)
+  }, [customerId, sync])
+
+  const dismissRejected = useCallback(() => {
+    if (customerId) setMerge(editMerge(customerId, (r) => ({ ...r, rejected: [] })))
+  }, [customerId])
+
+  const cart = useMemo(() => {
+    if (!authed) return guestCart(guest)
+    if (server) return server
+    // Server unreachable: the device lines still waiting are shown as an estimate, never hidden.
+    return merge.lines.length ? guestCart(merge.lines) : null
+  }, [authed, server, guest, merge])
+
+  const count = useMemo(() => cart?.items.reduce((sum, item) => sum + item.quantity, 0) ?? 0, [cart])
 
   const value = useMemo(
-    () => ({ cart, count: cart?.item_count ?? 0, loading, authed, refresh, setQuantity, addGuest, clear }),
-    [cart, loading, authed, refresh, setQuantity, addGuest, clear],
+    () => ({
+      cart,
+      count,
+      loading,
+      authed,
+      customerId,
+      merge,
+      syncError,
+      refresh,
+      setQuantity,
+      addGuest,
+      clear,
+      retrySync,
+      dismissRejected,
+    }),
+    [cart, count, loading, authed, customerId, merge, syncError, refresh, setQuantity, addGuest, clear, retrySync, dismissRejected],
   )
   return <CartCtx.Provider value={value}>{children}</CartCtx.Provider>
 }

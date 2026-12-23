@@ -1,19 +1,19 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 import { Icon } from '@agrimarket/ui'
-import { favourites, recentlyViewed } from '@/lib/memory'
+import { favourites, recentlyViewed, useMemory } from '@/lib/memory'
 
-/** Heart toggle on the buy box; state is per device, like the rest of the memory. */
+/** Heart toggle on the buy box; state follows the account (or this device for guests). */
 export function FavoriteButton({ productId, name }: { productId: string; name: string }) {
-  const [on, setOn] = useState(false)
-  useEffect(() => setOn(favourites.has(productId)), [productId])
+  const { favourites: favs } = useMemory()
+  const on = favs.includes(productId)
   return (
     <button
       type="button"
       aria-pressed={on}
       aria-label={on ? `Bỏ ${name} khỏi yêu thích` : `Lưu ${name} vào yêu thích`}
-      onClick={() => setOn(favourites.toggle(productId))}
+      onClick={() => favourites.toggle(productId)}
       className={`grid h-11 w-11 shrink-0 place-items-center rounded-lg border transition-colors ${
         on ? 'border-rose-200 bg-rose-50 text-rose-600' : 'border-ink-200 text-ink-500 hover:border-rose-200 hover:text-rose-600'
       }`}

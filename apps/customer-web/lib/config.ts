@@ -4,7 +4,7 @@ export const ADMIN_WEB = process.env.NEXT_PUBLIC_ADMIN_WEB ?? 'http://localhost:
 
 /**
  * Uploads live on the API origin (`/api/v1/uploads/:name`), seed images in the Next public dir.
- * ponytail: plain <img> everywhere — add next/image + remotePatterns when bandwidth matters.
+ * Only public storefront assets go through the image optimizer, never API uploads.
  */
 export const mediaUrl = (url: string | null | undefined): string | null =>
   url && url.startsWith('/uploads/') ? `${API_BASE}${url}` : (url ?? null)

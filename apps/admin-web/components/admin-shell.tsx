@@ -25,6 +25,8 @@ const NAV: Section[] = [
       { href: '/admin/danh-muc', label: 'Danh mục', icon: 'categories' },
       { href: '/admin/khuyen-mai', label: 'Khuyến mãi', icon: 'promotion' },
       { href: '/admin/kho', label: 'Kho & tồn', icon: 'warehouse' },
+      { href: '/admin/mua-hang', label: 'Đơn mua & công nợ', icon: 'supplier' },
+      { href: '/admin/cach-ly', label: 'Cách ly & tiêu hủy', icon: 'warehouse' },
     ],
   },
   {

@@ -181,6 +181,7 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
             <p className="text-ink-600">
               {[addr.street_detail, addr.ward, addr.district, addr.province].filter(Boolean).join(', ')}
             </p>
+            {addr.note && <p className="mt-1 whitespace-pre-wrap wrap-anywhere">Ghi chú cho người bán: {addr.note}</p>}
             <p className="mt-1 text-ink-600">
               Thanh toán: {PAYMENT_METHOD[order.payment_method] ?? order.payment_method}
             </p>

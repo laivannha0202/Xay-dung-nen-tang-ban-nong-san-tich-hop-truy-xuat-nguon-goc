@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
+import { FAVOURITES_MAX, RECENTLY_VIEWED_MAX, type ProductMemory } from '@agrimarket/core'
 import { cancelOrder } from '../services/orderCancellation.js'
-import { one, q, tx, txq } from '../db.js'
+import { one, q, tx, txq, type Tx } from '../db.js'
 import { parse, pagination } from '../lib/validate.js'
 import { requireCustomer, requireUser } from '../lib/auth.js'
 import { AppError, errors } from '../lib/errors.js'
@@ -15,11 +16,11 @@ import {
   buildQuote,
   type Quote,
   nextOrderCode,
-  quoteVersion,
   shipFeeFor,
 } from '../services/pricing.js'
 import {
   consumePromotionUse,
+  PromotionUsedUp,
   listPublicPromotions,
   listWallet,
   savedCodes,
@@ -65,7 +66,7 @@ async function cartPayload(customerId: string) {
     [customerId],
   )
   const subtotal = rows.reduce((s, r) => s + Math.round(r.quantity * r.base_price_vnd), 0)
-  const shipFee = shipFeeFor(subtotal)
+  const shipFee = rows.length ? shipFeeFor(subtotal) : 0
   return {
     items: rows.map((r) => ({ ...r, line_total_vnd: Math.round(r.quantity * r.base_price_vnd) })),
     subtotal_vnd: subtotal,
@@ -183,7 +184,13 @@ export async function customerRoutes(app: FastifyInstance) {
   app.put('/me/cart/items/:productId', async (req) => {
     const s = await requireCustomer(req)
     const { productId } = parse(z.object({ productId: z.string().uuid() }), req.params)
-    const body = parse(z.object({ quantity: z.coerce.number().nonnegative().max(100000) }), req.body)
+    const body = parse(z.object({
+      quantity: z.coerce.number().nonnegative().max(100000),
+      merge_customer_id: z.string().uuid().optional(),
+    }), req.body)
+    if (body.merge_customer_id && body.merge_customer_id !== s.sub) {
+      throw new AppError(403, 'ACCOUNT_CHANGED', 'Tài khoản đã thay đổi. Vui lòng đăng nhập lại.')
+    }
     await tx(async (c) => {
       const product = await txq<{ id: string; status: string; name: string; unit: string }>(
         c,
@@ -191,15 +198,17 @@ export async function customerRoutes(app: FastifyInstance) {
         [productId],
       )
       if (product.length === 0) throw errors.notFound('sản phẩm')
-      if (product[0]!.status !== 'ACTIVE') {
+      if (body.quantity > 0 && product[0]!.status !== 'ACTIVE') {
         throw errors.conflict('PRODUCT_UNAVAILABLE', `Sản phẩm "${product[0]!.name}" đã ngừng kinh doanh.`)
       }
+      if (body.quantity > 0 && roundQty(body.quantity) === 0) throw errors.invalid('Số lượng quá nhỏ.')
       if (body.quantity > 0 && !quantityAllowed(product[0]!.unit, body.quantity)) {
         throw errors.invalid(`Số lượng "${product[0]!.name}" phải là số nguyên theo ${product[0]!.unit}.`)
       }
       const cart = await txq<{ id: string }>(
         c,
-        `INSERT INTO carts (customer_id) VALUES ($1) ON CONFLICT (customer_id) DO UPDATE SET updated_at = now()
+        `INSERT INTO carts (customer_id, version) VALUES ($1, 1)
+         ON CONFLICT (customer_id) DO UPDATE SET version = carts.version + 1, updated_at = now()
          RETURNING id`,
         [s.sub],
       )
@@ -211,18 +220,22 @@ export async function customerRoutes(app: FastifyInstance) {
         await txq(
           c,
           `INSERT INTO cart_items (cart_id, product_id, quantity) VALUES ($1,$2,$3)
-           ON CONFLICT (cart_id, product_id) DO UPDATE SET quantity = $3`,
-          [cartId, productId, qty],
+           ON CONFLICT (cart_id, product_id) DO UPDATE SET quantity =
+             CASE WHEN $4 THEN GREATEST(cart_items.quantity, EXCLUDED.quantity) ELSE EXCLUDED.quantity END`,
+          [cartId, productId, qty, Boolean(body.merge_customer_id)],
         )
       }
-      await txq(c, `UPDATE carts SET version = version + 1, updated_at = now() WHERE id = $1`, [cartId])
     })
     return cartPayload(s.sub)
   })
 
   app.delete('/me/cart', async (req) => {
     const s = await requireCustomer(req)
-    await q(`DELETE FROM cart_items WHERE cart_id = (SELECT id FROM carts WHERE customer_id = $1)`, [s.sub])
+    await tx(async (c) => {
+      const [cart] = await txq<{ id: string }>(c,
+        `UPDATE carts SET version = version + 1, updated_at = now() WHERE customer_id = $1 RETURNING id`, [s.sub])
+      if (cart) await txq(c, `DELETE FROM cart_items WHERE cart_id = $1`, [cart.id])
+    })
     return cartPayload(s.sub)
   })
 
@@ -293,6 +306,140 @@ export async function customerRoutes(app: FastifyInstance) {
     return { ok: true, saved: false }
   })
 
+  // ---------------- favourites & recently viewed (account-scoped, shared web↔app) ----------------
+  // Every mutation answers with the full list, so a client never has to guess what the server kept.
+  const productMemory = async (customerId: string): Promise<ProductMemory> => {
+    const [favourites, viewed] = await Promise.all([
+      q<{ product_id: string }>(
+        `SELECT product_id FROM customer_favourites WHERE customer_id = $1 ORDER BY saved_at DESC, product_id`,
+        [customerId],
+      ),
+      q<{ product_id: string }>(
+        `SELECT product_id FROM customer_recently_viewed WHERE customer_id = $1 ORDER BY viewed_at DESC, product_id`,
+        [customerId],
+      ),
+    ])
+    return { favourites: favourites.map((r) => r.product_id), viewed: viewed.map((r) => r.product_id) }
+  }
+
+  const requireProduct = async (c: Tx, productId: string) => {
+    if ((await txq(c, `SELECT 1 FROM products WHERE id = $1`, [productId])).length === 0) throw errors.notFound('sản phẩm')
+  }
+
+  /** Keeps only the newest rows; the caps are the ones the clients display. */
+  const trimMemory = async (c: Tx, customerId: string) => {
+    await txq(
+      c,
+      `DELETE FROM customer_favourites WHERE customer_id = $1 AND product_id NOT IN (
+         SELECT product_id FROM customer_favourites WHERE customer_id = $1
+          ORDER BY saved_at DESC, product_id LIMIT $2)`,
+      [customerId, FAVOURITES_MAX],
+    )
+    await txq(
+      c,
+      `DELETE FROM customer_recently_viewed WHERE customer_id = $1 AND product_id NOT IN (
+         SELECT product_id FROM customer_recently_viewed WHERE customer_id = $1
+          ORDER BY viewed_at DESC, product_id LIMIT $2)`,
+      [customerId, RECENTLY_VIEWED_MAX],
+    )
+  }
+
+  const productIdParam = z.object({ productId: z.string().uuid() })
+  const idList = z.array(z.string().uuid())
+  // Another tab can change the cookie while this tab has offline edits pending.
+  async function memoryOwner(req: Parameters<typeof requireCustomer>[0]) {
+    const s = await requireCustomer(req)
+    const { owner } = parse(z.object({ owner: z.string().uuid().optional() }), req.query)
+    if (owner && owner !== s.sub) throw new AppError(403, 'ACCOUNT_CHANGED', 'Tài khoản đã thay đổi.')
+    return s
+  }
+
+  app.get('/me/memory', async (req) => {
+    const s = await memoryOwner(req)
+    return productMemory(s.sub)
+  })
+
+  app.post('/me/favourites/:productId', async (req) => {
+    const s = await memoryOwner(req)
+    const { productId } = parse(productIdParam, req.params)
+    await tx(async (c) => {
+      await requireProduct(c, productId)
+      // Re-saving moves the product to the front, like the clients' pushFront.
+      await txq(
+        c,
+        `INSERT INTO customer_favourites (customer_id, product_id) VALUES ($1,$2)
+         ON CONFLICT (customer_id, product_id) DO UPDATE SET saved_at = now()`,
+        [s.sub, productId],
+      )
+      await trimMemory(c, s.sub)
+    })
+    return productMemory(s.sub)
+  })
+
+  app.delete('/me/favourites/:productId', async (req) => {
+    const s = await memoryOwner(req)
+    const { productId } = parse(productIdParam, req.params)
+    await q(`DELETE FROM customer_favourites WHERE customer_id = $1 AND product_id = $2`, [s.sub, productId])
+    return productMemory(s.sub)
+  })
+
+  app.post('/me/recently-viewed/:productId', async (req) => {
+    const s = await memoryOwner(req)
+    const { productId } = parse(productIdParam, req.params)
+    await tx(async (c) => {
+      await requireProduct(c, productId)
+      await txq(
+        c,
+        `INSERT INTO customer_recently_viewed (customer_id, product_id) VALUES ($1,$2)
+         ON CONFLICT (customer_id, product_id) DO UPDATE SET viewed_at = now()`,
+        [s.sub, productId],
+      )
+      await trimMemory(c, s.sub)
+    })
+    return productMemory(s.sub)
+  })
+
+  /**
+   * Guest → account: the device's lists are added once after login. Existing server rows keep
+   * their own timestamps; guest ids unknown to the catalogue are skipped instead of failing the
+   * whole merge, so a delisted-and-deleted product can never block the rest.
+   */
+  app.post('/me/memory/merge', async (req) => {
+    const s = await memoryOwner(req)
+    const body = parse(
+      z.object({
+        favourites: idList.max(FAVOURITES_MAX).default([]),
+        viewed: idList.max(RECENTLY_VIEWED_MAX).default([]),
+      }),
+      req.body,
+    )
+    const favourites = [...new Set(body.favourites)]
+    const viewed = [...new Set(body.viewed)]
+    await tx(async (c) => {
+      // ord 1 is the guest's newest item, so it gets the latest timestamp.
+      await txq(
+        c,
+        `INSERT INTO customer_favourites (customer_id, product_id, saved_at)
+         SELECT $1, p.id, now() - (g.ord * interval '1 millisecond')
+           FROM unnest($2::uuid[]) WITH ORDINALITY AS g(id, ord)
+           JOIN products p ON p.id = g.id
+         ON CONFLICT (customer_id, product_id) DO NOTHING`,
+        [s.sub, favourites],
+      )
+      await txq(
+        c,
+        `INSERT INTO customer_recently_viewed (customer_id, product_id, viewed_at)
+         SELECT $1, p.id, now() - (g.ord * interval '1 millisecond')
+           FROM unnest($2::uuid[]) WITH ORDINALITY AS g(id, ord)
+           JOIN products p ON p.id = g.id
+         ON CONFLICT (customer_id, product_id) DO NOTHING`,
+        [s.sub, viewed],
+      )
+      await trimMemory(c, s.sub)
+    })
+    return productMemory(s.sub)
+  })
+
   // ---------------- checkout ----------------
   app.post('/checkout/preview', async (req) => {
     const s = await requireCustomer(req)
@@ -327,18 +474,19 @@ export async function customerRoutes(app: FastifyInstance) {
       [s.sub],
     ))
     if (items.length === 0) throw errors.invalid('Giỏ hàng trống.')
-    const quote = await tx((c) => buildQuote(c, items, body.promotion_code ?? null))
+    const quote = await tx((c) => buildQuote(c, items, body.promotion_code ?? null, false))
     // The voucher list is priced against *this* quote, so "thiếu 300.000₫" is a fact about the
     // shopper's own cart. Nothing personal leaks: codes are public programs.
-    const rows = await listPublicPromotions(null)
-    const saved = await savedCodes(null, s.sub)
+    const [rows, saved, serviceArea] = await Promise.all([
+      listPublicPromotions(null), savedCodes(null, s.sub), serviceAreaSummary(),
+    ])
     const availablePromotions = rows.map((p) => toView(p, quote.subtotal_vnd, saved.has(p.code)))
     return {
       ...quote,
       ship_fee_final: addressStatus === 'OK',
       address_status: addressStatus,
       ward_name: wardName,
-      service_area: await serviceAreaSummary(),
+      service_area: serviceArea,
       available_promotions: availablePromotions,
     }
   })
@@ -364,32 +512,7 @@ export async function customerRoutes(app: FastifyInstance) {
     const reqHash = createHash('sha256')
       .update(JSON.stringify({ a: body.address_id, p: body.payment_method, c: body.promotion_code ?? null, i: body.items ?? [] }))
       .digest('hex')
-    /** One contract for a fresh order and a replay: the code is always read back from the row. */
-    const receipt = async (orderId: string) => {
-      const row = await one<{ order_id: string; code: string; status: string; payment_status: string }>(
-        `SELECT id AS order_id, code, status, payment_status FROM orders WHERE id = $1`,
-        [orderId],
-      )
-      if (!row) throw errors.notFound('đơn hàng')
-      return row
-    }
-    const replayOf = async (existing: { order_id: string | null; request_hash: string }) => {
-      if (existing.request_hash !== reqHash) {
-        throw new AppError(409, 'IDEMPOTENCY_MISMATCH', 'Yêu cầu trùng mã nhưng nội dung khác.')
-      }
-      if (!existing.order_id) throw new AppError(409, 'IN_PROGRESS', 'Đơn hàng đang được xử lý, vui lòng chờ.')
-      return { ...(await receipt(existing.order_id)), idempotent: true as const }
-    }
-
-    // Replay of the same key returns the same order (TC13/TC18).
-    const existing = await one<{ order_id: string | null; request_hash: string }>(
-      `SELECT order_id, request_hash FROM idempotency_records WHERE customer_id = $1 AND key = $2`,
-      [s.sub, idemKey],
-    )
-    if (existing) return reply.code(200).send(await replayOf(existing))
-
-    // Set when this request found the key already claimed: the answer is the winner's order.
-    let replayFrom: { order_id: string | null; request_hash: string } | null = null
+    type Receipt = { order_id: string; code: string; status: string; payment_status: string }
     const result = await tx(async (c) => {
       // The key is claimed before anything is priced or reserved, so a second request with the
       // same key waits here instead of racing the cart/voucher/stock the first one is consuming.
@@ -401,14 +524,19 @@ export async function customerRoutes(app: FastifyInstance) {
         [s.sub, idemKey, reqHash],
       )
       if (claim.length === 0) {
-        // The winner holds the key. Read its row; a not-yet-committed winner simply waits above.
-        const row = await one<{ order_id: string | null; request_hash: string }>(
-          `SELECT order_id, request_hash FROM idempotency_records WHERE customer_id = $1 AND key = $2`,
-          [s.sub, idemKey],
-        )
-        if (!row) throw new AppError(409, 'IN_PROGRESS', 'Đơn hàng đang được xử lý, vui lòng chờ.')
-        replayFrom = row
-        return null
+        // Compare the persisted note separately so pre-upgrade keys still replay correctly.
+        // Reuse this transaction's connection even when every pool slot is handling a retry.
+        const [row] = await txq<Receipt & { request_hash: string; note: string }>(c,
+          `SELECT i.request_hash, i.order_id, o.code, o.status, o.payment_status,
+                  COALESCE(o.address_snapshot->>'note', '') AS note
+             FROM idempotency_records i LEFT JOIN orders o ON o.id = i.order_id
+            WHERE i.customer_id = $1 AND i.key = $2`, [s.sub, idemKey])
+        if (!row?.order_id) throw new AppError(409, 'IN_PROGRESS', 'Đơn hàng đang được xử lý, vui lòng chờ.')
+        const { request_hash, note, ...receipt } = row
+        if (request_hash !== reqHash || note !== (body.note ?? '')) {
+          throw new AppError(409, 'IDEMPOTENCY_MISMATCH', 'Yêu cầu trùng mã nhưng nội dung khác.')
+        }
+        return { ...receipt, idempotent: true }
       }
 
       const addr = await txq<Record<string, string> & { ward_code: string | null; needs_confirmation: boolean }>(
@@ -423,17 +551,16 @@ export async function customerRoutes(app: FastifyInstance) {
       // preview and submit, and that must never produce a deliverable order.
       const ward = await requireServiceableWard(c, a.ward_code)
 
-      const items = body.items ?? await txq<{ product_id: string; quantity: number }>(
-        c,
-        `SELECT ci.product_id, ci.quantity FROM cart_items ci JOIN carts c2 ON c2.id = ci.cart_id WHERE c2.customer_id = $1
-         ORDER BY ci.product_id`,
-        [s.sub],
-      )
+      // All cart writers take the parent lock first. Read lines in a NEW statement
+      // after any wait so two distinct checkout keys cannot consume the same cart.
+      const cart = body.items ? null : (await txq<{ id: string }>(c,
+        `UPDATE carts SET version = version + 1, updated_at = now() WHERE customer_id = $1 RETURNING id`,
+        [s.sub]))[0]
+      const items = body.items ?? (cart ? await txq<{ product_id: string; quantity: number }>(c,
+        `SELECT product_id, quantity FROM cart_items WHERE cart_id = $1`, [cart.id]) : [])
       if (items.length === 0) throw errors.invalid('Giỏ hàng trống.')
 
-      // Lock order is deterministic (adapters sorted) so concurrent checkouts cannot deadlock.
-      const sorted = [...items].sort((x, y) => x.product_id.localeCompare(y.product_id))
-      const quote = await buildQuote(c, sorted, body.promotion_code ?? null)
+      const quote = await buildQuote(c, items, body.promotion_code ?? null)
       // A code typed at checkout must still be usable at submit. If it expired, ran out or fell
       // below the minimum between preview and confirm, say so — the total would otherwise differ
       // from the one the shopper confirmed.
@@ -448,11 +575,11 @@ export async function customerRoutes(app: FastifyInstance) {
       }
 
       const code = await nextOrderCode(c)
-      const order = await txq<{ id: string }>(
+      const [order] = await txq<Receipt>(
         c,
         `INSERT INTO orders (code, customer_id, payment_method, address_snapshot, subtotal_vnd, discount_vnd,
                              ship_fee_vnd, total_vnd, promotion_id, promotion_snapshot)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id AS order_id, code, status, payment_status`,
         [
           code, s.sub, body.payment_method,
           JSON.stringify({
@@ -468,7 +595,7 @@ export async function customerRoutes(app: FastifyInstance) {
           quote.promotion ? JSON.stringify({ ...quote.promotion, discount_vnd: quote.promotion_discount_vnd }) : null,
         ],
       )
-      const orderId = order[0]!.id
+      const orderId = order!.order_id
 
       await allocateAndReserve(c, orderId, quote)
 
@@ -481,22 +608,21 @@ export async function customerRoutes(app: FastifyInstance) {
         // Guarded in SQL: two orders racing for the last use cannot both take it. The loser's
         // transaction rolls back whole — no order, no stock reservation, no consumed use.
         try {
-          await consumePromotionUse(c, quote.promotion!.id)
-        } catch {
+          await consumePromotionUse(c, quote.promotion.id)
+        } catch (error) {
+          if (!(error instanceof PromotionUsedUp)) throw error
           throw errors.conflict('PROMOTION_EXPIRED', 'Mã khuyến mãi vừa hết lượt sử dụng.')
         }
       }
       await txq(c, `UPDATE idempotency_records SET order_id = $3 WHERE customer_id = $1 AND key = $2`, [
         s.sub, idemKey, orderId,
       ])
-      await txq(c, `DELETE FROM cart_items WHERE cart_id = (SELECT id FROM carts WHERE customer_id = $1)`, [s.sub])
-      await txq(c, `UPDATE carts SET version = version + 1, updated_at = now() WHERE customer_id = $1`, [s.sub])
+      if (cart) await txq(c, `DELETE FROM cart_items WHERE cart_id = $1`, [cart.id])
       await audit(c, s.sub, 'order.created', 'order', orderId, '', null, { code, total: quote.total_vnd })
-      return { order_id: orderId, code }
+      return { ...order!, idempotent: false }
     })
 
-    if (replayFrom) return reply.code(200).send(await replayOf(replayFrom))
-    return reply.code(201).send({ ...(await receipt(result!.order_id)), idempotent: false })
+    return reply.code(result.idempotent ? 200 : 201).send(result)
   })
 
   app.get('/orders/by-request/:key', async (req) => {

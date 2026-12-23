@@ -47,6 +47,7 @@ interface Order {
   refunds: Array<{ id: string; amount_vnd: number; status: string; reason: string; created_at: string; reference: string | null }>
   late_transfers: Array<{ id: string; amount_vnd: number; reference: string; received_at: string; refunded_at: string | null; refund_reference: string | null }>
   shipment: { carrier: string; tracking_code: string; courier_name: string; status: string; delivered_at: string | null } | null
+  returns: Array<{ id: string; allocation_id: string; product_name: string; batch_code: string; warehouse_name: string; quantity: number; unit: string; status: string; reason: string; received_at: string; disposal_reason: string | null }>
   movements: Array<{ id: string; type: string; quantity: string; on_hand_after: string; batch_code: string; occurred_at: string }>
   audit: Array<{ id: string; action: string; note: string; actor_email: string | null; created_at: string }>
 }
@@ -74,15 +75,17 @@ const NEXT_ACTION: Record<string, { path: string; label: string }[]> = {
     { path: 'delivery_failed', label: 'Giao thất bại' },
   ],
   DELIVERED: [{ path: 'complete', label: 'Hoàn tất đơn' }],
+  DELIVERY_FAILED: [{ path: 'retry_delivery', label: 'Giao lại hàng đã xuất' }],
 }
 
 export default async function AdminOrderDetail({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params
   const cookie = await authCookie()
-  const [o, inv, carriers] = await Promise.all([
+  const [o, inv, carriers, warehouses] = await Promise.all([
     serverFetch<Order>(`/admin/orders/${id}`, cookie),
     serverFetch<Inv[]>('/admin/inventory', cookie),
     serverFetch<Array<{ carrier: string }>>('/admin/orders/carriers', cookie),
+    serverFetch<Array<{ id: string; name: string; status: string }>>('/admin/warehouses', cookie),
   ])
   if (!o) notFound()
   const addr = o.address_snapshot as Record<string, string>
@@ -103,7 +106,8 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
   const promotionHint =
     o.promotion_snapshot?.name ??
     (maxRefund > 0 ? `Còn có thể hoàn ${vnd(maxRefund)}` : 'Không có hạn mức hoàn')
-  const nextActions = NEXT_ACTION[o.status] ?? []
+  const nextActions = (NEXT_ACTION[o.status] ?? []).filter((a) => a.path !== 'retry_delivery' || (!o.returns.length && !refundedOrPending && !recalled))
+  const returnable = allAllocations.map((a) => ({ ...a, remaining: Math.round((Number(a.shipped_qty) - o.returns.filter((r) => r.allocation_id === a.id).reduce((sum, r) => sum + Number(r.quantity), 0)) * 1000) / 1000 })).filter((a) => a.remaining > 0)
 
   return (
     <div className="space-y-5 pb-4">
@@ -158,7 +162,7 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
 
       <section className="card-pad sticky bottom-3 z-20 flex flex-wrap items-center gap-2 shadow-sm">
         {nextActions.map((a) => (
-          <Act key={a.path} path={`/admin/orders/${o.id}/${a.path}`} label={a.label} className="btn-primary" />
+          <Act key={a.path} path={`/admin/orders/${o.id}/${a.path}`} label={a.label} className="btn-primary" promptLabel={a.path === 'retry_delivery' ? 'Lý do giao lại (xác nhận hàng vẫn đang vận chuyển)' : undefined} promptField="note" />
         ))}
         {o.status === 'PREPARING' && !o.needs_reallocation && <ShipForm orderId={o.id} carriers={carriers ?? []} />}
         {['PENDING', 'CONFIRMED', 'PREPARING'].includes(o.status) && (
@@ -248,6 +252,29 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
         </section>
       )}
 
+      {['DELIVERY_FAILED', 'DELIVERED', 'COMPLETED'].includes(o.status) && (
+        <section className="card-pad space-y-3">
+          <SectionHeader title="Nhận hàng trả và cách ly" hint="Hàng trả không được cộng vào tồn bán. Chỉ ghi nhận sau khi kho đã nhận hàng thực tế." />
+          {returnable.length > 0 && !!warehouses?.some((w) => w.status === 'ACTIVE') && (
+            <CreateForm path={`/admin/orders/${o.id}/returns`} title="Lập phiếu nhận trả" submitLabel="Nhận vào kho cách ly" requestKeyField="request_key" fields={<>
+              <Field name="allocation_id" label="Lô đã giao" required options={returnable.map((a) => ({ value: a.id, label: `${a.product_name} · ${a.batch_code} · Còn nhận ${a.remaining}` }))} />
+              <Field name="warehouse_id" label="Kho thực nhận" required options={warehouses.filter((w) => w.status === 'ACTIVE').map((w) => ({ value: w.id, label: w.name }))} />
+              <Field name="quantity" label="Số lượng thực nhận" type="number" step="0.001" required />
+              <Field name="reason" label="Lý do / tình trạng hàng" required />
+            </>} />
+          )}
+          {o.returns.map((r) => (
+            <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-ink-200 p-3 text-sm">
+              <div><p className="font-medium">{r.product_name} · {r.batch_code} · {qty(Number(r.quantity))} {r.unit}</p>
+                <p>{r.warehouse_name} · {dateTimeVN(r.received_at)} · {r.reason}</p>
+                <p>{r.status === 'DISPOSED' ? `Đã tiêu hủy · ${r.disposal_reason}` : 'Đang cách ly'}</p></div>
+              {r.status === 'QUARANTINED' && <Act path={`/admin/orders/${o.id}/returns/${r.id}/dispose`} label="Ghi nhận tiêu hủy" promptLabel="Lý do / biên bản tiêu hủy" promptField="reason" className="btn-secondary" />}
+            </div>
+          ))}
+          {!o.returns.length && <p className="hint">Chưa có hàng trả về.</p>}
+        </section>
+      )}
+
       <div className="grid gap-3 lg:grid-cols-2">
         <section className="card-pad text-sm">
           <SectionHeader title="Giao hàng" hint="Địa chỉ chốt tại thời điểm đặt, không đổi theo hồ sơ khách." />
@@ -257,7 +284,8 @@ export default async function AdminOrderDetail({ params }: { params: Promise<{ i
           <p className="text-ink-600">
             {[addr.street_detail, addr.ward, addr.district, addr.province].filter(Boolean).join(', ')}
           </p>
-          {o.note && <p className="mt-1 text-ink-600">Ghi chú: {o.note}</p>}
+          {addr.note && <p className="mt-1 whitespace-pre-wrap wrap-anywhere text-ink-800">Ghi chú của khách: {addr.note}</p>}
+          {o.note && o.note !== addr.note && <p className="mt-1 text-ink-600">Ghi chú: {o.note}</p>}
           <div className="mt-3 border-t border-ink-100 pt-3">
             <PatchForm
               path={`/admin/orders/${o.id}/shipment`}
